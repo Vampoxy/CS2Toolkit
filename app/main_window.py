@@ -49,7 +49,7 @@ class CS2Tool(FluentWindow):
     def __init__(self):
         super().__init__()
         install_numeric_wheel_guard()
-        self.version = "1.7.3"
+        self.version = "1.7.4"
         self._last_received_flash = None
         self.repo_url = "https://github.com/clover-233/CS2Toolkit"
         self.is_dark_mode = False
@@ -362,7 +362,9 @@ class CS2Tool(FluentWindow):
         self.music_box_tab = MusicBoxPage(self.music_box, self)
         self.music_box_tab.setObjectName("music_box_tab")
 
-        self.integrated_sound_page = IntegratedSoundPage(self.gsi_manager, self.config_manager, self)
+        self.integrated_sound_page = IntegratedSoundPage(
+            self.gsi_manager, self.config_manager, self,
+            audio_sessions=self.visual_handler.audio_session_controller)
         self.integrated_sound_page.setObjectName("integrated_sound_page")
 
         self.gsi_tab = self.integrated_sound_page

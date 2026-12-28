@@ -38,12 +38,12 @@ class IntegratedSoundPage(QWidget):
     volume_changed = Signal(float)    # 音量改变
     test_sound_requested = Signal(str)  # 测试音效请求
 
-    def __init__(self, gsi_manager=None, config_manager=None, parent=None):
+    def __init__(self, gsi_manager=None, config_manager=None, parent=None, *, audio_sessions=None):
         super().__init__(parent)
         self.gsi_manager = gsi_manager
         self.config_manager = config_manager
         self.parent = parent
-        self.sound_player = SoundPlayer()
+        self.sound_player = SoundPlayer(audio_sessions=audio_sessions)
         self._result_audio = ResultAudioTracker(self, self._play_result_sound)
         self._awp_kill_played = False
         self._kill_session_map = ''
@@ -515,9 +515,12 @@ class IntegratedSoundPage(QWidget):
 
     @_runtime_events.setter
     def _runtime_events(self, events):
+        old_fire = [e for e in getattr(self, '_events', ()) if e.get('event') == 'weapon_fire']
+        if old_fire and old_fire != [e for e in events if e.get('event') == 'weapon_fire']:
+            self.sound_player.stop_channel('weapon_fire')
         self._events = events
         self._result_types = {e.get('event') for e in events if e.get('enabled') is not False
-                              and e.get('event') in ('awp_result', 'player_death')}
+                              and e.get('event') in ('awp_result', 'player_death', 'weapon_fire')}
         self._result_audio.reset()
 
     def _play_result_sound(self, event, *, miss=False):
@@ -658,7 +661,9 @@ class IntegratedSoundPage(QWidget):
 
         self._awp_kill_played = False
         if self._result_types:
-            self._awp_kill_played = self._result_audio.observe(game_state, awp='awp_result' in self._result_types)
+            self._awp_kill_played = self._result_audio.observe(
+                game_state, awp='awp_result' in self._result_types,
+                on_fire=self._play_weapon_sound if 'weapon_fire' in self._result_types else None)
 
         player = game_state.get('player', {})
         if not player:
@@ -767,42 +772,25 @@ class IntegratedSoundPage(QWidget):
                 self._current_active_weapon = current_active
                 self._last_switch_time = time.time()
 
-        if not triggered_events:
-            return
-
-        # 对于每一个触发了转换的事件，去事件列表中寻找最匹配的配置
-        # 优先级：精确匹配 > "所有枪械"
         for t_weapon, t_event in triggered_events:
-            best_sound = None
-            best_volume = 50
-            matched_specificity = 0 # 0=未匹配, 1=匹配到"所有枪械", 2=精确匹配特定武器
+            self._play_weapon_sound(t_weapon, t_event)
 
-            for config in self._runtime_events:
-                c_weapon = config.get('weapon')
-                c_event = config.get('event')
-                c_sound = config.get('sound')
-
-                if not all([c_weapon, c_event, c_sound]):
+    def _play_weapon_sound(self, weapon, event='weapon_fire'):
+        # P2000 is named hkp2000 in GSI and p2000 in saved profiles.
+        alias = 'weapon_p2000' if weapon == 'weapon_hkp2000' else weapon
+        channel = 'weapon_fire' if event == 'weapon_fire' else 'weapon'
+        for target in ((weapon, alias), ('all_weapons',)):
+            for rule in self._runtime_events:
+                if (rule.get('event') != event or rule.get('enabled') is False
+                        or rule.get('weapon') not in target):
                     continue
-
-                if c_event == t_event:
-                    if c_weapon == t_weapon:
-                        # 精确匹配，最高优先级
-                        if matched_specificity < 2:
-                            best_sound = c_sound
-                            best_volume = config.get('volume', 50)
-                            matched_specificity = 2
-                    elif c_weapon == 'all_weapons':
-                        # "所有枪械"匹配，次级优先级
-                        if matched_specificity < 1:
-                            best_sound = c_sound
-                            best_volume = config.get('volume', 50)
-                            matched_specificity = 1
-
-            # 如果找到了合适的音效，则播放
-            if best_sound and os.path.exists(best_sound):
-                self.sound_player.play_sound(best_sound, best_volume, channel="weapon")
-                print(f"[GSI音效] 触发武器事件音效: {t_weapon} ({t_event}), 音量: {best_volume}%")
+                path = rule.get('sound')
+                if isinstance(path, str) and os.path.isfile(path):
+                    options = {}
+                    if channel == 'weapon_fire' and rule.get('fire_duck') is True:
+                        options['fire_duck_percent'] = rule.get('fire_duck_percent', 25)
+                    self.sound_player.play_sound(path, rule.get('volume', 50), channel=channel, **options)
+                    return
 
     def _process_kill_events(self, game_state: dict, player: dict):
         """处理炸弹、击杀和死亡事件"""

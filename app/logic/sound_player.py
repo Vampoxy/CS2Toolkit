@@ -17,15 +17,17 @@ class SoundPlayer:
     """
     使用 QtMultimedia 播放音效的封装类，支持同时播放多个音效。
     """
-    def __init__(self):
+    def __init__(self, *, audio_sessions=None):
+        self._audio_sessions = audio_sessions
         self._players = []  # 存储多个播放器实例
         self._max_players = 10  # 最大同时播放数量
 
-    def play_sound(self, sound_path, volume=None, channel="default", *, playback_rate=1.0, duration=0):
+    def play_sound(self, sound_path, volume=None, channel="default", *, playback_rate=1.0, duration=0,
+                   fire_duck_percent=None):
         """
         播放指定路径的音效文件。
         支持 mp3, wav 等 QtMultimedia 支持的格式。
-        每次播放都会创建新的播放器实例，支持同时播放多个音效。
+        不同通道可同时播放。连续开火时复用仍在播放的同一音效。
         可以通过指定 channel 来实现同类音效的打断（如切枪打断上一次切枪）。
         :param sound_path: 音效文件路径
         :param volume: 音量 (0-100)，如果为None则使用默认音量50%
@@ -37,6 +39,24 @@ class SoundPlayer:
             return
 
         self._cleanup_finished_players()
+        if (channel != 'weapon_fire' or self._audio_sessions is None or volume == 0
+                or type(fire_duck_percent) is not int or not 0 <= fire_duck_percent < 100):
+            fire_duck_percent = None
+        if channel == 'weapon_fire' and not duration and playback_rate == 1.0:
+            for info in self._players:
+                if info['channel'] != channel or 'fade' in info or not info.get('reusable'):
+                    continue
+                current = info['player']
+                if (current.source() != QUrl.fromLocalFile(sound_path)
+                        or info.get('fire_duck_percent') != fire_duck_percent):
+                    continue
+                info['audio_output'].setVolume(.5 if volume is None else volume / 100.)
+                # Avoid continually cancelling a slow first load during automatic fire.
+                if current.mediaStatus() == QMediaPlayer.LoadingMedia:
+                    return
+                if current.isSeekable() and current.playbackState() == QMediaPlayer.PlayingState:
+                    current.setPosition(0)
+                    return
         # Only repeated AWP outcomes keep the original playhead and deadline.
         # Ordinary streaks still replace the previous kill on every event.
         if channel in ('awp_kill', 'awp_miss') and any(
@@ -84,9 +104,21 @@ class SoundPlayer:
             'player': player,
             'audio_output': audio_output,
             'finished': False,
-            'channel': channel
+            'channel': channel,
+            'reusable': channel == 'weapon_fire' and not duration and playback_rate == 1.0,
         }
         self._players.append(player_info)
+        if fire_duck_percent is not None:
+            player_info['fire_duck_percent'] = fire_duck_percent
+
+            def sync_game_volume(state):
+                playing = state == QMediaPlayer.PlayingState and not player_info['finished']
+                if playing != player_info.get('ducking', False):
+                    player_info['ducking'] = playing
+                    self._audio_sessions.request_fire_reduction(fire_duck_percent if playing else None)
+
+            player.playbackStateChanged.connect(sync_game_volume)
+            player.errorOccurred.connect(lambda *_: self._finish(player_info))
 
         # Start the limit when audio is ready. A stale timeout can only
         # stop its own player, never a replacement on the same channel.
@@ -133,6 +165,8 @@ class SoundPlayer:
         # 清理已完成播放的播放器
         finished_players = [p for p in self._players if p['finished']]
         for player_info in finished_players:
+            if player_info.pop('ducking', False):
+                self._audio_sessions.request_fire_reduction(None)
             fade = player_info.pop('fade', None)
             if fade is not None:
                 fade.stop()

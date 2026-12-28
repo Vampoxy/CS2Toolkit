@@ -1,21 +1,26 @@
 import os
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidgetItem
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtGui import QPixmap, QIcon
 from qfluentwidgets import StrongBodyLabel, BodyLabel, PushButton
 from ..logic.kill_feedback import kill_master_volume, kill_sound_volume
+from ..logic.result_audio import is_firearm
 
 
 REALTIME_EVENT_ITEMS = (
     '--- 全局音效 ---', '全局击杀', '--- 其他音效 ---',
     '切换到', '换弹', '使用武器击杀', '道具投出', '爆头击杀',
-    'AWP 开火判定', '玩家死亡',
+    'AWP 开火判定', '玩家死亡', '武器开火',
 )
 REALTIME_EVENT_MAPPING = {1: 'kill', 3: 'active', 4: 'reloading', 5: 'weapon_kill', 6: 'grenade_thrown',
-                          7: 'headshot', 8: 'awp_result', 9: 'player_death'}
+                          7: 'headshot', 8: 'awp_result', 9: 'player_death', 10: 'weapon_fire'}
 RETIRED_REALTIME_EVENTS = frozenset(('bomb_planted', 'bomb_defused'))
 FIXED_EVENT_TARGETS = {'kill': '全局事件', 'headshot': '全局事件', 'player_death': '全局事件',
                        'awp_result': 'weapon_awp'}
+
+
+def fire_weapon_names(mapping):
+    return [label for label, code in mapping.items() if code == 'all_weapons' or is_firearm(code)]
 
 
 class ActionCard(QWidget):
@@ -147,6 +152,7 @@ class EventConfigWidget(QWidget):
         self.on_edit = on_edit
         self.sound_path = ""
         self.result_options = {}
+        self.fire_options = {}
         self.event_enabled = True
         self.is_advanced = False
         self._basic_volume = 50
@@ -209,10 +215,14 @@ class EventConfigWidget(QWidget):
         
         # 组合所有的中文名称供下拉框使用
         all_cn_names = weapon_names_cn + grenade_names_cn
+        self._all_targets = all_cn_names
+        self._fire_targets = fire_weapon_names(self.weapon_cn_to_en)
+        self._showing_fire_targets = False
         self.weapon_name_input.addItems(all_cn_names)
         
         # 添加搜索/自动补全功能
         completer = QCompleter(all_cn_names, self)
+        self._weapon_completer = completer
         completer.setFilterMode(Qt.MatchContains)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         self.weapon_name_input.setCompleter(completer)
@@ -349,6 +359,16 @@ class EventConfigWidget(QWidget):
 
     def _update_ui_state_for_event_type(self, index):
         event = REALTIME_EVENT_MAPPING.get(index)
+        firing = event == 'weapon_fire'
+        if firing != self._showing_fire_targets:
+            self._showing_fire_targets = firing
+            choices = self._fire_targets if firing else self._all_targets
+            with QSignalBlocker(self.weapon_name_input):
+                current = self.weapon_name_input.currentText()
+                self.weapon_name_input.clear()
+                self.weapon_name_input.addItems(choices)
+                self.weapon_name_input.setCurrentText(current if current in choices else choices[0])
+                self._weapon_completer.model().setStringList(choices)
         paired = event == 'awp_result'
         for control in (self.volume_caption, self.volume_slider, self.volume_label, self.test_btn):
             control.setVisible(not paired)
@@ -414,6 +434,8 @@ class EventConfigWidget(QWidget):
             config['enabled'] = False
         if config['event'] == 'awp_result':
             config.update(self.result_options)
+        if config['event'] == 'weapon_fire':
+            config.update(self.fire_options)
         if self.is_advanced:
             config["master_volume"] = self.volume_slider.value()
             config["sounds_1_5"] = self.sounds_1_5
@@ -450,6 +472,8 @@ class EventConfigWidget(QWidget):
             self.event_type_combo.blockSignals(False)
             
             self.result_options = {k: config[k] for k in ('duration', 'miss_sound', 'miss_duration', 'miss_volume') if k in config}
+            self.fire_options = {k: config[k] for k in ('fire_duck', 'fire_duck_percent')
+                                 if event_type == 'weapon_fire' and k in config}
             self.event_enabled = config.get("enabled", True)
             self.sound_path = config.get("sound") or ''
             self.is_advanced = config.get("is_advanced", False) and event_type in ('kill', 'headshot', 'weapon_kill')

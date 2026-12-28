@@ -51,6 +51,95 @@ class ResultAudioTests(unittest.TestCase):
         self.play = self.page.sound_player.play_sound
         self.send = self.page.process_game_state
 
+    def test_fire_per_decrease_with_specific_weapon_priority(self):
+        self.page._runtime_events = [
+            dict(event='weapon_fire', weapon='all_weapons', sound=self.normal),
+            dict(event='weapon_fire', weapon='weapon_ak47', sound=self.kill, volume=23),
+            dict(event='weapon_fire', weapon='weapon_p2000', sound=self.death, volume=61),
+            dict(event='weapon_fire', weapon='weapon_awp', sound=self.miss, enabled=False)]
+        for name, clips in [('weapon_ak47', [30, 29, 29, 25, 30]),
+                            ('weapon_hkp2000', [13, 12]), ('weapon_awp', [5, 4])]:
+            for clip in clips:
+                self.send(snapshot(clip, name=name))
+        self.assertEqual(self.play.call_args_list, [
+            call(self.kill, 23, channel='weapon_fire'), call(self.kill, 23, channel='weapon_fire'),
+            call(self.death, 61, channel='weapon_fire'), call(self.normal, 50, channel='weapon_fire')])
+        self.assertFalse(self.page._result_audio.timer.isActive())
+
+    def test_fire_ignores_invalid_transitions(self):
+        self.page._runtime_events = [dict(event='weapon_fire', weapon='all_weapons', sound=self.normal)]
+        self.send(snapshot(5))
+        self.send(snapshot(4, state='reloading'))
+        self.send(snapshot(3, health=0))
+        self.send(snapshot(2))
+        other = snapshot(1)
+        other['player']['activity'] = 'spectating'
+        self.send(other)
+        self.send(snapshot(0))
+        self.send(snapshot(1, name='weapon_flashbang'))
+        self.send(snapshot(0, name='weapon_flashbang'))
+        self.send(snapshot(5))
+        next_round = snapshot(4)
+        next_round['map']['round'] += 1
+        self.send(next_round)
+        self.play.assert_not_called()
+
+    def test_fire_does_not_consume_awp_or_kill(self):
+        self.page._runtime_events = self.page._runtime_events + [
+            dict(event='weapon_fire', weapon='weapon_awp', sound=self.miss, volume=32)]
+        self.send(snapshot(5))
+        self.send(snapshot(4))
+        self.play.assert_called_once_with(self.miss, 32, channel='weapon_fire')
+        self.send(snapshot(4, 1))
+        self.assertEqual(self.play.call_args_list[1:], [
+            call(self.kill, 70, channel='awp_kill', duration=.8), call(self.normal, 50, channel='kill')])
+
+    def test_fire_obeys_round_end_and_config_changes(self):
+        rule = dict(event='weapon_fire', weapon='all_weapons', sound=self.normal)
+        self.page._runtime_events = [dict(rule, enabled=False)]
+        self.send(snapshot(5))
+        self.send(snapshot(4))
+        self.page._runtime_events = [rule]
+        self.send(snapshot(3))
+        end = snapshot(2)
+        end['round']['phase'] = 'over'
+        self.send(end)
+        self.play.assert_not_called()
+
+    def test_fire_and_reload_use_independent_channels(self):
+        self.page._runtime_events = [
+            dict(event='weapon_fire', weapon='all_weapons', sound=self.normal),
+            dict(event='weapon_fire', weapon='weapon_awp', sound=self.normal + '.missing'),
+            dict(event='reloading', weapon='weapon_awp', sound=self.death)]
+        self.send(snapshot(5))
+        self.send(snapshot(4))
+        self.send(snapshot(4, state='reloading'))
+        self.send(snapshot(5))
+        self.assertEqual(self.play.call_args_list, [
+            call(self.normal, 50, channel='weapon_fire'), call(self.death, 50, channel='weapon')])
+
+    def test_fire_dialog_and_row(self):
+        parent = QWidget()
+        self.addCleanup(parent.deleteLater)
+        editor = AddEventDialog(parent)
+        row = EventConfigWidget(parent)
+        editor.event_type_combo.setCurrentIndex(10)
+        self.assertEqual(editor.weapon_name_input.currentText(), '所有枪械')
+        for name in editor.fire_weapon_names:
+            weapon = editor.weapon_cn_to_en[name]
+            editor.set_config(dict(event='weapon_fire', weapon=weapon, sound=self.normal, volume=43))
+            row.set_config(editor.get_config())
+            saved = row.get_config()
+            self.assertEqual((saved['event'], saved['weapon'], saved['sound'], saved['volume']),
+                             ('weapon_fire', weapon, self.normal, 43))
+            for widget in (editor, row):
+                self.assertNotIn(widget.weapon_en_to_cn['weapon_knife'],
+                                 [item.text for item in widget.weapon_name_input.items])
+        for widget in (editor, row):
+            widget.event_type_combo.setCurrentIndex(5)
+            self.assertIn(widget.weapon_en_to_cn['weapon_knife'],
+                          [item.text for item in widget.weapon_name_input.items])
+
     def test_one_shot_two_kills_no_duplicate_and_streak_preserved(self):
         self.send(snapshot(5))
         self.send(snapshot(4, 2))
@@ -215,6 +304,25 @@ class ResultAudioTests(unittest.TestCase):
         self.assertTrue(row.weapon_name_input.isHidden())
         self.assertEqual(row.get_config()['event'], 'player_death')
         self.assertNotIn('miss_sound', row.get_config())
+
+    def test_burst_reuses_player_and_resets_position(self):
+        with wave.open(self.normal, 'wb') as stream:
+            stream.setparams((1, 2, 8000, 0, 'NONE', ''))
+            stream.writeframes(b'\0\0' * 24000)
+        player = SoundPlayer()
+        self.addCleanup(pump, 150)
+        self.addCleanup(player.stop_all)
+        player.play_sound(self.normal, 0, channel='weapon_fire')
+        pump(350)
+        first = player._players[0]['player']
+        self.assertGreater(first.position(), 0)
+        player.play_sound(self.normal, 0, channel='weapon_fire')
+        self.assertIs(player._players[0]['player'], first)
+        self.assertEqual(first.position(), 0)
+        pump(150)
+        self.assertGreater(first.position(), 0)
+        player.stop_all(keep_kill=True)
+        self.assertFalse(player._players)
 
     def test_duration_limit_isolated_from_other_channels_and_replacements(self):
         with wave.open(self.kill, 'wb') as stream:

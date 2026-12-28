@@ -6,6 +6,13 @@ from PySide6.QtCore import QTimer, Qt
 from .kill_feedback import _count, _mapping, ammo_decreases
 
 
+def is_firearm(name):
+    return (isinstance(name, str) and name.startswith('weapon_')
+            and not name.startswith(('weapon_knife', 'weapon_bayonet'))
+            and name not in ('weapon_c4', 'weapon_hegrenade', 'weapon_smokegrenade',
+                             'weapon_flashbang', 'weapon_molotov', 'weapon_incgrenade', 'weapon_decoy'))
+
+
 class ResultAudioTracker:
     WAIT_MS = 450
 
@@ -56,7 +63,7 @@ class ResultAudioTracker:
             self.pending_until = None
             self.play('awp_result', miss=True)
 
-    def observe(self, packet, *, awp):
+    def observe(self, packet, *, awp, on_fire=None):
         """Return True when the dedicated AWP kill track was requested."""
         player = _mapping(packet.get('player'))
         game_map = _mapping(packet.get('map'))
@@ -102,17 +109,28 @@ class ResultAudioTracker:
             self.death_played = False
 
         previous = self.weapons
-        self.weapons = _mapping(player.get('weapons')) if awp and self.health else {}
-        if not awp or died or not self.health or not last_health:
+        track_ammo = awp or on_fire is not None
+        self.weapons = _mapping(player.get('weapons')) if track_ammo and self.health else {}
+        if not track_ammo or died or not self.health or not last_health:
             self.timer.stop()
             self.pending_until = None
+            return False
+
+        changes = list(ammo_decreases(self.weapons, previous))
+        # One GSI snapshot can cover a burst. Never stack several clips at once.
+        if on_fire is not None and len(changes) == 1 and phase != 'over':
+            old, item = changes[0]
+            states = (old.get('state'), item.get('state'))
+            if (is_firearm(item.get('name')) and item.get('type') not in ('Grenade', 'Knife', 'C4')
+                    and 'reloading' not in states and ('active' in states or 'firing' in states)):
+                on_fire(item['name'])
+        if not awp:
             return False
 
         now = packet.get('_toolkit_received_at', time.monotonic())
         if self.pending_until is not None and now >= self.pending_until:
             self.timer.stop()
             self._no_kill()
-        changes = list(ammo_decreases(self.weapons, previous))
         if changes:
             old, item = changes[0]
             if (len(changes) == 1 and item.get('name') == 'weapon_awp'

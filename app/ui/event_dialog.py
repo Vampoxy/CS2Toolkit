@@ -3,10 +3,11 @@ from PySide6.QtCore import Qt
 from qfluentwidgets import (
     TitleLabel, SubtitleLabel, BodyLabel, LineEdit, ComboBox, 
     PushButton, Slider, MessageBox, CheckBox, EditableComboBox, MessageBoxBase, DoubleSpinBox,
-    ToolButton, FluentIcon, CaptionLabel, StrongBodyLabel
+    ToolButton, FluentIcon, CaptionLabel, StrongBodyLabel, SwitchButton
 )
 import os
-from .components import REALTIME_EVENT_ITEMS, REALTIME_EVENT_MAPPING, RETIRED_REALTIME_EVENTS, FIXED_EVENT_TARGETS
+from .components import (REALTIME_EVENT_ITEMS, REALTIME_EVENT_MAPPING, RETIRED_REALTIME_EVENTS,
+                         FIXED_EVENT_TARGETS, fire_weapon_names)
 from ..logic.sound_player import SoundPlayer, clip_seconds
 from ..logic.kill_feedback import kill_master_volume
 from .builtin_media_dialog import BuiltinMediaDialog
@@ -176,6 +177,7 @@ class AddEventDialog(MessageBoxBase):
         
         # 保留原有的列表以供切换
         self.weapon_names_cn_list = weapon_names_cn
+        self.fire_weapon_names = fire_weapon_names(self.weapon_cn_to_en)
         
         self.weapon_name_input.addItems(weapon_names_cn)
         
@@ -228,6 +230,37 @@ class AddEventDialog(MessageBoxBase):
         basic_layout.addRow(BodyLabel("音量:"), volume_layout)
         
         form_layout.addRow(self.basic_container)
+
+        self.fire_duck_box = QWidget()
+        duck = QVBoxLayout(self.fire_duck_box)
+        duck.setContentsMargins(0, 0, 0, 0)
+        toggle = QHBoxLayout()
+        toggle.addWidget(BodyLabel("开火时降低游戏原声"))
+        toggle.addStretch()
+        self.fire_duck_switch = SwitchButton()
+        self.fire_duck_switch.setOnText("开")
+        self.fire_duck_switch.setOffText("关")
+        toggle.addWidget(self.fire_duck_switch)
+        duck.addLayout(toggle)
+        self.fire_duck_level = QWidget()
+        level = QHBoxLayout(self.fire_duck_level)
+        level.setContentsMargins(0, 0, 0, 0)
+        level.addWidget(BodyLabel("保留音量"))
+        self.fire_duck_slider = Slider(Qt.Horizontal)
+        self.fire_duck_slider.setRange(0, 100)
+        self.fire_duck_slider.setValue(25)
+        self.fire_duck_value = BodyLabel("25%")
+        self.fire_duck_value.setMinimumWidth(42)
+        self.fire_duck_slider.valueChanged.connect(lambda value: self.fire_duck_value.setText(f"{value}%"))
+        level.addWidget(self.fire_duck_slider, 1)
+        level.addWidget(self.fire_duck_value)
+        duck.addWidget(self.fire_duck_level)
+        self.fire_duck_level.hide()
+        self.fire_duck_switch.checkedChanged.connect(self.fire_duck_level.setVisible)
+        tip = CaptionLabel("播放开火音效时降低 CS2 全部声音，包括脚步和语音。音效结束后自动恢复。")
+        tip.setWordWrap(True)
+        duck.addWidget(tip)
+        form_layout.addRow(self.fire_duck_box)
 
         self.result_container = QWidget()
         results = QVBoxLayout(self.result_container)
@@ -367,6 +400,7 @@ class AddEventDialog(MessageBoxBase):
             self.advanced_checkbox.setChecked(False)
             
         event = REALTIME_EVENT_MAPPING.get(index)
+        self.fire_duck_box.setVisible(event == 'weapon_fire')
         self.result_container.setVisible(event == 'awp_result')
         self.basic_container.setVisible(event != 'awp_result' and not self.advanced_checkbox.isChecked())
         if event in FIXED_EVENT_TARGETS:
@@ -388,9 +422,7 @@ class AddEventDialog(MessageBoxBase):
             if current_text in self.grenade_names_cn:
                 self.weapon_name_input.setCurrentText(current_text)
             
-            from PySide6.QtCore import QStringListModel
-            model = QStringListModel(self.grenade_names_cn)
-            self.completer.setModel(model)
+            self.completer.model().setStringList(self.grenade_names_cn)
         else:  # 其他事件：使用武器击杀、切换到、换弹
             self.weapon_name_label.setText("武器名称:")
             self.weapon_name_label.show()
@@ -400,15 +432,16 @@ class AddEventDialog(MessageBoxBase):
             # 切换为武器列表
             current_text = self.weapon_name_input.currentText()
             self.weapon_name_input.clear()
-            self.weapon_name_input.addItems(self.weapon_names_cn_list)
-            if current_text in self.weapon_names_cn_list:
+            choices = self.fire_weapon_names if event == 'weapon_fire' else self.weapon_names_cn_list
+            self.weapon_name_input.addItems(choices)
+            if current_text in choices:
                 self.weapon_name_input.setCurrentText(current_text)
+            elif event == 'weapon_fire':
+                self.weapon_name_input.setCurrentText("所有枪械")
             elif current_text == "全局事件" or current_text in self.grenade_names_cn:
                 self.weapon_name_input.setCurrentText("")
                 
-            from PySide6.QtCore import QStringListModel
-            model = QStringListModel(self.weapon_names_cn_list)
-            self.completer.setModel(model)
+            self.completer.model().setStringList(choices)
     
     def _on_volume_changed(self, value):
         # 当音量滑块值改变时更新显示
@@ -450,6 +483,10 @@ class AddEventDialog(MessageBoxBase):
             return
         # 验证武器名称
         weapon_name = self.weapon_name_input.currentText().strip()
+        if (REALTIME_EVENT_MAPPING.get(self.event_type_combo.currentIndex()) == 'weapon_fire'
+                and weapon_name not in self.fire_weapon_names):
+            MessageBox("请选择枪械", "请从列表选择具体枪械或所有枪械。", self).exec()
+            return
         if not weapon_name:
             MessageBox("错误", "请输入武器名称", self).exec()
             return
@@ -516,6 +553,9 @@ class AddEventDialog(MessageBoxBase):
             "is_advanced": self.advanced_checkbox.isChecked()
         }
         
+        if event_type == 'weapon_fire':
+            config['fire_duck'] = self.fire_duck_switch.isChecked()
+            config['fire_duck_percent'] = self.fire_duck_slider.value()
         if event_type == 'awp_result':
             config.update(self.kill_clip.save(''))
             config.update(self.miss_clip.save('miss_'))
@@ -539,6 +579,9 @@ class AddEventDialog(MessageBoxBase):
         event_index_mapping = {event: index for index, event in REALTIME_EVENT_MAPPING.items()}
         event_index = event_index_mapping.get(event_type, 3)
         self.event_type_combo.setCurrentIndex(event_index)
+        self.fire_duck_switch.setChecked(event_type == 'weapon_fire' and config.get('fire_duck') is True)
+        percent = config.get('fire_duck_percent', 25)
+        self.fire_duck_slider.setValue(percent if type(percent) is int and 0 <= percent <= 100 else 25)
         if event_type == 'awp_result':
             self.kill_clip.load(config, '')
             self.miss_clip.load(config, 'miss_')
