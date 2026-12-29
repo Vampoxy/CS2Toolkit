@@ -12,7 +12,7 @@ from qfluentwidgets import (
 )
 import os
 from ..logic.killconfirm_bridge import owns_kills
-from ..logic.kill_feedback import KillFeedbackTracker, ammo_decreases, kill_sound_volume
+from ..logic.kill_feedback import KillFeedbackTracker, ammo_decreases, configured_headshot_sound, kill_sound_volume
 from ..logic.kill_effect_presets import builtin_audio_override, builtin_audio_rate, set_scheme
 import time
 from .components import EventConfigWidget, RETIRED_REALTIME_EVENTS
@@ -1048,16 +1048,19 @@ class IntegratedSoundPage(QWidget):
 
     def _dispatch_kill(self, weapon, count):
         self.sound_player.stop_channel('awp_miss')
+        headshot = self._last_kill_feedback.get('headshot') is True
         if not self._awp_kill_played:
             self.sound_player.stop_channel('awp_kill')
         if self._awp_kill_played:
-            # Pair the dedicated track with one global streak cue. Do not add
-            # another overlapping weapon/headshot rule for this same kill.
-            paired = self._play_kill_sound('kill', None, count)
-            route = 'awp_result+kill' if paired else 'awp_result'
+            # The AWP result already owns one channel. Pick just one companion.
+            if headshot and self._play_kill_sound('headshot', 'weapon_awp', count, specific_only=True):
+                route = 'awp_result+weapon_headshot'
+            else:
+                paired = self._play_kill_sound('kill', None, count)
+                route = 'awp_result+kill' if paired else 'awp_result'
         elif owns_kills(self.config_manager):
             route = 'external'
-        elif self._last_kill_feedback.get('headshot') and self._play_kill_sound('headshot', None, count):
+        elif headshot and self._play_kill_sound('headshot', self._last_kill_feedback.get('weapon_id'), count):
             route = 'headshot'
         elif weapon and (self._play_kill_sound('weapon_kill', weapon, count)
                          or self._play_kill_sound('weapon_kill', 'all_weapons', count)):
@@ -1068,19 +1071,20 @@ class IntegratedSoundPage(QWidget):
             self._last_kill_at = time.monotonic()
         record('realtime_kill', count=count, phase=self._audio_phase, route=route)
 
-    def _play_kill_sound(self, event_type, weapon_name, kill_count):
+    def _play_kill_sound(self, event_type, weapon_name, kill_count, *, specific_only=False):
         """播放击杀音效，支持高级连杀配置"""
         if owns_kills(self.config_manager):
             return True  # Handled externally; do not fall through to another local sound.
-        if event_type=='headshot':
-            from ..logic.kill_feedback import configured_headshot_sound
-            selected=configured_headshot_sound(self._runtime_events,kill_count)
-            if selected is None:return False
-            self.sound_player.play_sound(*selected,channel='kill')
+        if event_type == 'headshot':
+            selected = configured_headshot_sound(self._runtime_events, kill_count, weapon_name,
+                                                 specific_only=specific_only)
+            if selected is None:
+                return False
+            self.sound_player.play_sound(*selected, channel='kill')
             return True
         headshot=getattr(self,'_last_kill_feedback',{}).get('headshot') is True
         builtin = (builtin_audio_override(self.config_manager,kill_count,headshot=True) if headshot
-                   else builtin_audio_override(self.config_manager,kill_count)) if self.config_manager and event_type!='headshot' else None
+                   else builtin_audio_override(self.config_manager,kill_count)) if self.config_manager else None
         if builtin is not None:
             path, volume = builtin
             if path:
@@ -1104,9 +1108,8 @@ class IntegratedSoundPage(QWidget):
             # 检查事件类型和武器匹配
             # 对于全局击杀事件，只检查事件类型，不检查武器名称
             if config_event == event_type:
-                if event_type=='headshot' and config.get('enabled') is False:continue
                 # 当查找 weapon_kill 时，匹配传入的武器名称 (可能是特定武器，也可能是 'all_weapons')
-                if event_type in ('kill','headshot') or (event_type == 'weapon_kill' and config_weapon == weapon_name):
+                if event_type == 'kill' or (event_type == 'weapon_kill' and config_weapon == weapon_name):
                     print(f"[GSI音效] 找到匹配的配置!")
 
                     sound_path = config.get('sound')

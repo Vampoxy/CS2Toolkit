@@ -160,6 +160,50 @@ class ResultAudioTests(unittest.TestCase):
             call(self.normal, 50, channel='kill')])
         self.assertFalse(self.page._result_audio.timer.isActive())
 
+    def test_awp_headshot_replaces_only_global_streak_and_preserves_count(self):
+        self.page._runtime_events = self.page._runtime_events + [
+            dict(event='headshot', sound=self.miss),
+            dict(event='headshot', weapon='weapon_awp', sound=self.death, volume=47)]
+        self.send(snapshot(5))
+        first = snapshot(4, 1)
+        first['player']['state']['round_killhs'] = 1
+        self.send(first)
+        self.send(first)
+        second = snapshot(3, 2)
+        second['player']['state']['round_killhs'] = 1
+        self.send(second)
+        self.assertEqual(self.play.call_args_list, [
+            call(self.kill, 70, channel='awp_kill', duration=.8),
+            call(self.death, 47, channel='kill'),
+            call(self.kill, 70, channel='awp_kill', duration=.8),
+            call(self.normal, 50, channel='kill')])
+        self.assertEqual(self.page.round_kills, 2)
+
+    def test_deciding_awp_headshot_with_late_confirmation(self):
+        self.page._runtime_events = self.page._runtime_events + [
+            dict(event='headshot', weapon='weapon_awp', sound=self.death, volume=62)]
+        self.send(snapshot(5))
+        self.send(snapshot(4))
+        final = snapshot(4, 1, state='holstered')
+        final['player']['state']['round_killhs'] = 1
+        final['round']['phase'] = 'over'
+        final['map']['round'] += 1
+        self.send(final)
+        self.send(final)
+        self.assertEqual(self.play.call_args_list, [
+            call(self.kill, 70, channel='awp_kill', duration=.8), call(self.death, 62, channel='kill')])
+
+    def test_missing_awp_headshot_keeps_global_streak_not_global_headshot(self):
+        self.page._runtime_events = self.page._runtime_events + [
+            dict(event='headshot', sound=self.miss),
+            dict(event='headshot', weapon='weapon_awp', sound=self.death + '.missing')]
+        self.send(snapshot(5))
+        shot = snapshot(4, 1)
+        shot['player']['state']['round_killhs'] = 1
+        self.send(shot)
+        self.assertEqual(self.play.call_args_list, [
+            call(self.kill, 70, channel='awp_kill', duration=.8), call(self.normal, 50, channel='kill')])
+
     def test_awp_still_plays_when_global_missing(self):
         self.page._runtime_events = [self.result]
         self.send(snapshot(5))

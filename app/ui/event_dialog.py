@@ -7,9 +7,9 @@ from qfluentwidgets import (
 )
 import os
 from .components import (REALTIME_EVENT_ITEMS, REALTIME_EVENT_MAPPING, RETIRED_REALTIME_EVENTS,
-                         FIXED_EVENT_TARGETS, fire_weapon_names)
+                         FIXED_EVENT_TARGETS, event_weapon_target, fire_weapon_names)
 from ..logic.sound_player import SoundPlayer, clip_seconds
-from ..logic.kill_feedback import kill_master_volume
+from ..logic.kill_feedback import headshot_target, kill_master_volume
 from .builtin_media_dialog import BuiltinMediaDialog
 from .dialog_scrolling import fit_dialog_contents
 
@@ -189,6 +189,9 @@ class AddEventDialog(MessageBoxBase):
         
         self.weapon_name_label = BodyLabel("武器名称:")
         form_layout.addRow(self.weapon_name_label, self.weapon_name_input)
+        self.headshot_tip = CaptionLabel("优先播放指定枪械的爆头音效，未配置时使用“所有枪械”的爆头音效。")
+        self.headshot_tip.setWordWrap(True)
+        form_layout.addRow(self.headshot_tip)
         
         # 连杀配置选项 (仅在击杀事件时显示)
         self.advanced_checkbox = CheckBox("启用连杀音效配置（可添加至 50 杀）")
@@ -401,6 +404,7 @@ class AddEventDialog(MessageBoxBase):
             
         event = REALTIME_EVENT_MAPPING.get(index)
         self.fire_duck_box.setVisible(event == 'weapon_fire')
+        self.headshot_tip.setVisible(event == 'headshot')
         self.result_container.setVisible(event == 'awp_result')
         self.basic_container.setVisible(event != 'awp_result' and not self.advanced_checkbox.isChecked())
         if event in FIXED_EVENT_TARGETS:
@@ -432,11 +436,12 @@ class AddEventDialog(MessageBoxBase):
             # 切换为武器列表
             current_text = self.weapon_name_input.currentText()
             self.weapon_name_input.clear()
-            choices = self.fire_weapon_names if event == 'weapon_fire' else self.weapon_names_cn_list
+            guns_only = event in ('weapon_fire', 'headshot')
+            choices = self.fire_weapon_names if guns_only else self.weapon_names_cn_list
             self.weapon_name_input.addItems(choices)
             if current_text in choices:
                 self.weapon_name_input.setCurrentText(current_text)
-            elif event == 'weapon_fire':
+            elif guns_only:
                 self.weapon_name_input.setCurrentText("所有枪械")
             elif current_text == "全局事件" or current_text in self.grenade_names_cn:
                 self.weapon_name_input.setCurrentText("")
@@ -483,7 +488,7 @@ class AddEventDialog(MessageBoxBase):
             return
         # 验证武器名称
         weapon_name = self.weapon_name_input.currentText().strip()
-        if (REALTIME_EVENT_MAPPING.get(self.event_type_combo.currentIndex()) == 'weapon_fire'
+        if (REALTIME_EVENT_MAPPING.get(self.event_type_combo.currentIndex()) in ('weapon_fire', 'headshot')
                 and weapon_name not in self.fire_weapon_names):
             MessageBox("请选择枪械", "请从列表选择具体枪械或所有枪械。", self).exec()
             return
@@ -529,13 +534,13 @@ class AddEventDialog(MessageBoxBase):
         event_type = event_mapping.get(event_index, "active")
         
         # 为全局事件设置正确的武器名称
-        weapon_name = FIXED_EVENT_TARGETS.get(event_type, weapon_name)
+        weapon_name = event_weapon_target(event_type, weapon_name)
         
         # 为事件生成名称
         if event_index == 1:
             name = "全局击杀音效"
         elif event_type=='headshot':
-            name='爆头击杀音效'
+            name = '爆头击杀音效' if weapon_name == '全局事件' else f'{weapon_name_cn} 爆头击杀音效'
         elif event_type == 'player_death':
             name = '玩家死亡音效'
         elif event_type == 'awp_result':
@@ -602,6 +607,8 @@ class AddEventDialog(MessageBoxBase):
         self._update_ui_state_for_event_type(event_index)
         # 先按事件切换武器/道具列表，再恢复选择，避免编辑时变成“所有道具”。
         weapon_name = config.get("weapon", "")
+        if event_type == 'headshot':
+            weapon_name = headshot_target(weapon_name)
         if weapon_name:
             weapon_name_cn = self.weapon_en_to_cn.get(weapon_name, weapon_name)
             index = self.weapon_name_input.findText(weapon_name_cn)

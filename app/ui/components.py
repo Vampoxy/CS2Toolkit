@@ -3,7 +3,7 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWi
 from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtGui import QPixmap, QIcon
 from qfluentwidgets import StrongBodyLabel, BodyLabel, PushButton
-from ..logic.kill_feedback import kill_master_volume, kill_sound_volume
+from ..logic.kill_feedback import headshot_target, kill_master_volume, kill_sound_volume
 from ..logic.result_audio import is_firearm
 
 
@@ -15,8 +15,15 @@ REALTIME_EVENT_ITEMS = (
 REALTIME_EVENT_MAPPING = {1: 'kill', 3: 'active', 4: 'reloading', 5: 'weapon_kill', 6: 'grenade_thrown',
                           7: 'headshot', 8: 'awp_result', 9: 'player_death', 10: 'weapon_fire'}
 RETIRED_REALTIME_EVENTS = frozenset(('bomb_planted', 'bomb_defused'))
-FIXED_EVENT_TARGETS = {'kill': '全局事件', 'headshot': '全局事件', 'player_death': '全局事件',
+FIXED_EVENT_TARGETS = {'kill': '全局事件', 'player_death': '全局事件',
                        'awp_result': 'weapon_awp'}
+
+
+def event_weapon_target(event, weapon):
+    if event == 'headshot':
+        code = headshot_target(weapon)
+        return '全局事件' if code == 'all_weapons' else code
+    return FIXED_EVENT_TARGETS.get(event, weapon)
 
 
 def fire_weapon_names(mapping):
@@ -359,7 +366,7 @@ class EventConfigWidget(QWidget):
 
     def _update_ui_state_for_event_type(self, index):
         event = REALTIME_EVENT_MAPPING.get(index)
-        firing = event == 'weapon_fire'
+        firing = event in ('weapon_fire', 'headshot')
         if firing != self._showing_fire_targets:
             self._showing_fire_targets = firing
             choices = self._fire_targets if firing else self._all_targets
@@ -420,7 +427,7 @@ class EventConfigWidget(QWidget):
         event_mapping = REALTIME_EVENT_MAPPING
         
         # 强制为全局事件设置武器名称，防止意外覆盖
-        weapon_name = FIXED_EVENT_TARGETS.get(event_mapping.get(event_index), weapon_name)
+        weapon_name = event_weapon_target(event_mapping.get(event_index), weapon_name)
             
         config = {
             "weapon": weapon_name,
@@ -452,6 +459,8 @@ class EventConfigWidget(QWidget):
         
         try:
             weapon_name = config.get("weapon", "")
+            if config.get('event') == 'headshot':
+                weapon_name = headshot_target(weapon_name)
             if weapon_name:
                 # 将英文武器名称转换为中文显示
                 weapon_name_cn = self.weapon_en_to_cn.get(weapon_name, weapon_name)

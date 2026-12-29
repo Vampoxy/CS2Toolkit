@@ -138,7 +138,7 @@ class GSISoundHandler:
                 tracker=KillFeedbackTracker();tracker.observe(self.last_game_state)
                 feedback=tracker.observe(gsi_data) or {}
                 if feedback.get('headshot') is True and configured_headshot_sound(
-                        self.config_manager.get('gsi_events',[]),count) is not None:
+                        self.config_manager.get('gsi_events',[]), count, feedback.get('weapon_id')) is not None:
                     return  # The realtime event page owns this headshot sound.
             builtin = builtin_audio_override(self.config_manager, count) if self.config_manager else None
             if builtin is not None:

@@ -53,21 +53,21 @@ def ammo_decreases(current, previous_weapons):
             yield old, item
 
 
-def kill_weapon_context(player, previous_weapons, mode=''):
+def _kill_weapon_item(player, previous_weapons):
     """Best-effort inventory attribution; a switch alone is not a kill event."""
     current = _mapping(player.get('weapons'))
     previous_weapons = _mapping(previous_weapons)
     fired = [dict(item, state='active') for _, item in ammo_decreases(current, previous_weapons)]
     if len(fired) == 1:
-        return weapon_context({'weapons': {'fired': fired[0]}}, mode)
+        return fired[0]
     active = next((_mapping(item) for item in current.values()
                    if _mapping(item).get('state') == 'active'), {})
     old_active = next((_mapping(item) for item in previous_weapons.values()
                        if _mapping(item).get('state') == 'active'), {})
     if (not fired and active.get('name') and active.get('name') == old_active.get('name')
             and active.get('type') not in ('Grenade', 'C4')):
-        return weapon_context(player, mode)
-    return '', 150 if mode == 'casual' else 300
+        return active
+    return {}
 
 
 class KillFeedbackTracker:
@@ -100,8 +100,10 @@ class KillFeedbackTracker:
                 number, number + 1 if type(number) is int else number):
             return None
         current_hs = _count(state.get('round_killhs'))
-        return dict(kill_delta=current - kills, headshot=(
-            hs is not None and current_hs is not None and current_hs - hs == current - kills))
+        return dict(kill_delta=current - kills,
+                    weapon_id=_kill_weapon_item(player, self.weapons).get('name'),
+                    headshot=(hs is not None and current_hs is not None
+                              and current_hs - hs == current - kills))
 
     def observe(self, packet):
         packet = _mapping(packet)
@@ -140,9 +142,11 @@ class KillFeedbackTracker:
             difference = headshots - previous[2]
             if difference == delta: headshot = True
             elif difference == 0: headshot = False
-        weapon, reward = kill_weapon_context(player, old_weapons, game_map.get('mode'))
+        item = _kill_weapon_item(player, old_weapons)
+        weapon, reward = weapon_context({'weapons': {'kill': item}}, game_map.get('mode'))
         self.score = min(10_000_000, self.score + min(delta, 50)*reward)
         return {'headshot': headshot, 'kill_delta': min(delta, 50), 'weapon': weapon,
+                'weapon_id': item.get('name'),
                 'target': '恐怖分子' if player.get('team') == 'CT' else '反恐精英',
                 'reward': reward*min(delta, 50), 'score': self.score,
                 'reward_estimated': True}
@@ -189,18 +193,35 @@ def kill_sound_volume(event, level):
     return _percent(level, 50) * kill_master_volume(event) / 100
 
 
-def configured_headshot_sound(events, count):
-    """Resolve an explicit, enabled headshot override; missing media falls back."""
-    if not isinstance(events,list):return None
-    for event in events:
-        if not isinstance(event,dict) or event.get('event')!='headshot' or event.get('enabled') is False:continue
-        path,level=event.get('sound'),event.get('volume',50)
-        slots=event.get('sounds_1_5',[])
-        if event.get('is_advanced') and isinstance(slots,list):
-            configured=[i for i,item in enumerate(slots[:50]) if isinstance(item,dict) and item.get('path')]
-            if configured:
-                item=_mapping(slots[min(max(0,count-1),max(configured))])
-                candidate=item.get('path')
-                if isinstance(candidate,str) and Path(candidate).is_file():path,level=candidate,item.get('volume',50)
-        if isinstance(path,str) and path and Path(path).is_file():return path,kill_sound_volume(event, level)
+def headshot_target(name):
+    """Old profiles used 全局事件 or omitted the weapon for global headshots."""
+    if name in (None, '', '全局事件', '所有枪械', 'all_weapons'):
+        return 'all_weapons'
+    return 'weapon_p2000' if name == 'weapon_hkp2000' else name
+
+
+def configured_headshot_sound(events, count, weapon=None, *, specific_only=False):
+    """Prefer the matching weapon over the global rule, regardless of row order."""
+    if not isinstance(events, list):
+        return None
+    weapon = headshot_target(weapon)
+    targets = [] if weapon == 'all_weapons' else [weapon]
+    if not specific_only:
+        targets.append('all_weapons')
+    for target in targets:
+        for event in events:
+            if (not isinstance(event, dict) or event.get('event') != 'headshot'
+                    or event.get('enabled') is False or headshot_target(event.get('weapon')) != target):
+                continue
+            path, level = event.get('sound'), event.get('volume', 50)
+            slots = event.get('sounds_1_5', [])
+            if event.get('is_advanced') and isinstance(slots, list):
+                configured = [i for i, slot in enumerate(slots[:50]) if _mapping(slot).get('path')]
+                if configured:
+                    item = _mapping(slots[min(max(0, count - 1), configured[-1])])
+                    candidate = item.get('path')
+                    if isinstance(candidate, str) and Path(candidate).is_file():
+                        path, level = candidate, item.get('volume', 50)
+            if isinstance(path, str) and path and Path(path).is_file():
+                return path, kill_sound_volume(event, level)
     return None
