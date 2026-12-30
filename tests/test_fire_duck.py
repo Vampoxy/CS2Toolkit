@@ -83,6 +83,20 @@ class FireDuckTests(unittest.TestCase):
         other.SimpleAudioVolume.SetMasterVolume.assert_not_called()
         self.assertEqual(game.SimpleAudioVolume.GetMasterVolume.call_count, 2)
 
+    def test_post_round_shot_releases_duck_when_next_round_starts(self):
+        sessions = Mock()
+        page = IntegratedSoundPage(audio_sessions=sessions)
+        self.addCleanup(page.deleteLater)
+        self.addCleanup(pump, 120)
+        self.addCleanup(page.sound_player.stop_all)
+        page._runtime_events = [dict(self.rule, fire_duck=True, fire_duck_percent=15)]
+        page.process_game_state(snapshot(30, name='weapon_ak47'))
+        for ammo in (30, 29):
+            page.process_game_state(dict(snapshot(ammo, name='weapon_ak47'), round={'phase': 'over'}))
+        self.wait_for_volume_change(sessions, 1)
+        page.process_game_state(dict(snapshot(30, name='weapon_ak47'), round={'phase': 'freezetime'}))
+        self.assertEqual(sessions.request_fire_reduction.call_args_list, [call(15), call(None)])
+
     def test_repeated_shots_natural_end_and_stop(self):
         sessions = Mock()
         page = IntegratedSoundPage(audio_sessions=sessions)

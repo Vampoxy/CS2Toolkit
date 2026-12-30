@@ -94,17 +94,62 @@ class ResultAudioTests(unittest.TestCase):
         self.assertEqual(self.play.call_args_list[1:], [
             call(self.kill, 70, channel='awp_kill', duration=.8), call(self.normal, 50, channel='kill')])
 
-    def test_fire_obeys_round_end_and_config_changes(self):
+    def test_fire_uses_fresh_baseline_after_config_changes(self):
         rule = dict(event='weapon_fire', weapon='all_weapons', sound=self.normal)
         self.page._runtime_events = [dict(rule, enabled=False)]
         self.send(snapshot(5))
         self.send(snapshot(4))
         self.page._runtime_events = [rule]
         self.send(snapshot(3))
+        self.play.assert_not_called()
         end = snapshot(2)
         end['round']['phase'] = 'over'
         self.send(end)
-        self.play.assert_not_called()
+        self.play.assert_called_once_with(self.normal, 50, channel='weapon_fire')
+
+    def test_deciding_shot_and_followup_fire_do_not_repeat_kill_or_start_awp_miss(self):
+        self.page._runtime_events = self.page._runtime_events + [
+            dict(event='weapon_fire', weapon='weapon_awp', sound=self.miss, volume=32)]
+        self.send(snapshot(5))
+        for ammo in (4, 4, 3, 3):
+            end = dict(snapshot(ammo, 1), round={'phase': 'over'})
+            end['map']['round'] += 1
+            self.send(end)
+        fire = call(self.miss, 32, channel='weapon_fire')
+        self.assertCountEqual(self.play.call_args_list, [
+            fire, call(self.kill, 70, channel='awp_kill', duration=.8),
+            call(self.normal, 50, channel='kill'), fire])
+        self.assertFalse(self.page._result_audio.timer.isActive())
+
+    def test_late_deciding_shot_after_settlement_without_inventory(self):
+        self.page._runtime_events = [dict(event='weapon_fire', weapon='all_weapons', sound=self.normal)]
+        self.send(snapshot(5))
+        end = dict(snapshot(4), round={'phase': 'over'})
+        self.send(dict(end, player={}))
+        self.send(dict(end, player={**end['player'], 'weapons': {}}))
+        self.send(end)
+        self.send(end)
+        self.play.assert_called_once_with(self.normal, 50, channel='weapon_fire')
+
+    def test_post_round_fire_requires_living_local_player_and_stops_at_gameover(self):
+        self.page._runtime_events = [dict(event='weapon_fire', weapon='all_weapons', sound=self.normal)]
+        def over(ammo, **kwargs):
+            return dict(snapshot(ammo, **kwargs), round={'phase': 'over'})
+        self.send(snapshot(5))
+        self.send(over(5))
+        self.page._final_death_until = 0
+        self.send(over(4))
+        self.send(over(3, state='reloading'))
+        other = over(2)
+        other['player']['steamid'] = 'teammate'
+        self.send(other)
+        self.send(over(1, health=0, deaths=1))
+        self.send(dict(snapshot(5), round={'phase': 'freezetime'}))
+        self.send(snapshot(5))
+        end = over(4)
+        end['map']['phase'] = 'gameover'
+        self.send(end)
+        self.play.assert_called_once_with(self.normal, 50, channel='weapon_fire')
 
     def test_fire_and_reload_use_independent_channels(self):
         self.page._runtime_events = [

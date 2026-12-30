@@ -205,9 +205,11 @@ class SoundPlayer:
             if info['channel'] in channels:
                 self._finish(info)
 
-    def stop_all(self, fade_ms=0, *, keep_kill=False):
+    def stop_all(self, fade_ms=0, *, keep_kill=False, keep_fire=False):
         """Fade only the clips already owned by this player instance."""
         for info in list(self._players):
+            if keep_fire and info['channel'] == 'weapon_fire':
+                continue
             if keep_kill and info['channel'] in ('kill', 'awp_kill'):
                 continue
             if fade_ms <= 0:

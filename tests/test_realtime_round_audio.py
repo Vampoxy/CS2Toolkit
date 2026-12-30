@@ -82,6 +82,17 @@ class RoundAudioTests(unittest.TestCase):
         self.player.stop_channel('kill')
         self.assertFalse(self.player._players)
 
+    def test_shot_immediately_before_over_survives_fade_until_freeze(self):
+        self.page._runtime_events = [dict(event='weapon_fire', weapon='all_weapons', sound=self.clip)]
+        self.send(snapshot(5))
+        self.send(snapshot(4))
+        shot = self.only()
+        self.send(dict(snapshot(4), round={'phase': 'over'}))
+        pump(450)
+        self.assertIs(self.only(), shot)
+        self.send(dict(snapshot(5), round={'phase': 'freezetime'}))
+        self.assertFalse(self.player._players)
+
     def test_final_awp_pair_continues_until_next_round(self):
         self.send(dict(snapshot(4, 1), round={'phase': 'over'}))
         pair = self.paired()

@@ -30,10 +30,44 @@ class ResultAudioTracker:
         self.kills = self.deaths = self.health = None
         self.death_played = False
 
-    def cancel_shot(self):
+    def cancel_shot(self, *, keep_ammo=False):
         self.timer.stop()
-        self.weapons = {}
+        if not keep_ammo:
+            self.weapons = {}
         self.pending_until = None
+
+    @staticmethod
+    def _emit_fire(changes, on_fire):
+        # A single snapshot can include a burst. Emit at most one unambiguous shot.
+        if on_fire is None or len(changes) != 1:
+            return
+        old, item = changes[0]
+        states = (old.get('state'), item.get('state'))
+        if (is_firearm(item.get('name')) and item.get('type') not in ('Grenade', 'Knife', 'C4')
+                and 'reloading' not in states and ('active' in states or 'firing' in states)):
+            on_fire(item['name'])
+
+    def observe_round_end_fire(self, packet, on_fire):
+        """Only track local shots during settlement, without arming AWP results."""
+        player = _mapping(packet.get('player'))
+        # The phase update can arrive before the local inventory update.
+        if not player:
+            return
+        health = _count(_mapping(player.get('state')).get('health'))
+        deaths = _count(_mapping(player.get('match_stats')).get('deaths'))
+        if (not self.key or not self.health or self.death_played or not health
+                or self._died(health, deaths)
+                or _mapping(packet.get('provider')).get('steamid') != self.key[2]
+                or player.get('steamid') != self.key[2] or player.get('team') != self.key[3]
+                or player.get('activity') == 'spectating'
+                or player.get('spectarget') not in (None, 0, '0', -1, '-1', '')):
+            self.weapons = {}
+            return
+        current = _mapping(player.get('weapons'))
+        if not current:
+            return
+        previous, self.weapons = self.weapons, current
+        self._emit_fire(list(ammo_decreases(self.weapons, previous)), on_fire)
 
     def confirm_death(self, packet):
         """Consume only explicit local death evidence, never the observed player's stats."""
@@ -117,13 +151,8 @@ class ResultAudioTracker:
             return False
 
         changes = list(ammo_decreases(self.weapons, previous))
-        # One GSI snapshot can cover a burst. Never stack several clips at once.
-        if on_fire is not None and len(changes) == 1 and phase != 'over':
-            old, item = changes[0]
-            states = (old.get('state'), item.get('state'))
-            if (is_firearm(item.get('name')) and item.get('type') not in ('Grenade', 'Knife', 'C4')
-                    and 'reloading' not in states and ('active' in states or 'firing' in states)):
-                on_fire(item['name'])
+        if phase != 'over':
+            self._emit_fire(changes, on_fire)
         if not awp:
             return False
 

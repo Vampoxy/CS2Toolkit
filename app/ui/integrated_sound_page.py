@@ -54,6 +54,7 @@ class IntegratedSoundPage(QWidget):
         self._audio_timeout.setTimerType(Qt.PreciseTimer)
         self._audio_timeout.timeout.connect(self._leave_audio_session)
         self._last_kill_at = None
+        self._last_fire_at = None
         self._final_kill = None
         self.previous_weapon_states = {}  # 存储之前的武器状态
         self.current_pack_path = None
@@ -547,16 +548,18 @@ class IntegratedSoundPage(QWidget):
             record('realtime_death', stage='missing_file', phase=self._audio_phase)
         return False
 
-    def _reset_round_audio(self, fade_ms=0, keep_death=False, keep_kill=False):
-        if keep_death:
-            self._result_audio.cancel_shot()
+    def _reset_round_audio(self, fade_ms=0, keep_death=False, keep_kill=False, track_fire=False):
+        if keep_death or track_fire:
+            self._result_audio.cancel_shot(keep_ammo=track_fire)
         else:
             self._result_audio.reset()
             self._final_death_until = 0
         self._final_kill = self._last_kill_at = None
-        # Only the deciding kill may finish naturally. The next round, map
-        # change or disconnect always calls this again without the exception.
-        self.sound_player.stop_all(fade_ms, keep_kill=keep_kill)
+        # Let the deciding shot finish, but fade older long clips as usual.
+        keep_fire = (track_fire and self._last_fire_at is not None
+                     and time.monotonic() - self._last_fire_at <= .45)
+        self._last_fire_at = None
+        self.sound_player.stop_all(fade_ms, keep_kill=keep_kill, keep_fire=keep_fire)
         self._awp_kill_played = False
         self._kill_session_needs_baseline = True
         self.round_kills = self.previous_round_kills = 0
@@ -617,9 +620,11 @@ class IntegratedSoundPage(QWidget):
         number = game_map.get('round')
         if phase == 'over' or game_map.get('phase') == 'gameover':
             now = time.monotonic()
+            game_over = game_map.get('phase') == 'gameover'
+            track_fire = not game_over and 'weapon_fire' in self._result_types
             if self._audio_phase != 'over':
                 # Only the last live local baseline may supply a late kill. Do not
-                # reopen weapon, grenade or missed-shot events during settlement.
+                # reopen switch, grenade or missed-shot events during settlement.
                 pending = None
                 if (self._audio_phase == 'live' and phase == 'over' and self._kill_feedback
                         and not self.previous_observing_state and self.previous_is_alive):
@@ -628,15 +633,21 @@ class IntegratedSoundPage(QWidget):
                 recent = self._last_kill_at is not None and now - self._last_kill_at <= .45
                 self._audio_phase = 'over'
                 # GSI may send the result before the victim's health/death count.
-                keep = 'player_death' in self._result_types and game_map.get('phase') != 'gameover'
-                self._reset_round_audio(fade_ms=300, keep_death=keep, keep_kill=recent)
+                keep = 'player_death' in self._result_types and not game_over
+                self._reset_round_audio(fade_ms=300, keep_death=keep, keep_kill=recent,
+                                        track_fire=track_fire)
                 self._final_kill = pending
                 self._final_death_until = now + .75 if keep else 0
-            if game_map.get('phase') == 'gameover' or now > self._final_death_until:
+            if game_over:
+                self.sound_player.stop_channel('weapon_fire')
                 self._result_audio.reset()
-            elif self._result_audio.confirm_death(game_state):
+            elif now <= self._final_death_until and self._result_audio.confirm_death(game_state):
                 self._final_kill = None
                 self.sound_player.stop_all(300)
+            elif track_fire:
+                self._result_audio.observe_round_end_fire(game_state, self._play_weapon_sound)
+            elif now > self._final_death_until:
+                self._result_audio.reset()
             if phase == 'over':
                 self._confirm_final_kill(game_state, now)
             return False
@@ -790,6 +801,8 @@ class IntegratedSoundPage(QWidget):
                     if channel == 'weapon_fire' and rule.get('fire_duck') is True:
                         options['fire_duck_percent'] = rule.get('fire_duck_percent', 25)
                     self.sound_player.play_sound(path, rule.get('volume', 50), channel=channel, **options)
+                    if channel == 'weapon_fire':
+                        self._last_fire_at = time.monotonic()
                     return
 
     def _process_kill_events(self, game_state: dict, player: dict):
