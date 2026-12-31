@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import test_update_controller as fixture
-from app.updates.releases import Release
+from app.updates.releases import Release, ReleaseClient, SOURCES
 from app.updates.package import write_package_manifest, file_sha256
 import zipfile
 
@@ -27,6 +27,59 @@ class CurrentSourceFallbackTests(unittest.TestCase):
                 output.write(path, 'package/'+path.name)
         return Release('github','1.6.1','CS2Toolkit.zip','https://example.com/new',
                        file_sha256(archive),manifest['build_id']), archive
+
+    def test_production_sources_use_canonical_owner_then_fork(self):
+        self.assertEqual([name for name, _ in SOURCES], ['gitee', 'github', 'fork'])
+        self.assertIn('/repos/Vampoxy/CS2Toolkit/releases?', dict(SOURCES)['github'])
+        self.assertIn('/repos/wdsj-cmd/CS2Toolkit/releases?', dict(SOURCES)['fork'])
+
+    def test_gitee_match_with_both_github_lists_unreachable_is_incomplete(self):
+        self.install_current()
+        client = ReleaseClient()
+        self.updater.client_factory = lambda: client
+        old = self.release
+        primary = [{'tag_name': 'v'+old.version, 'assets': [
+            {'name': old.name, 'url': old.url, 'digest': 'sha256:'+old.sha256}]}]
+        with patch.object(client, '_bytes', side_effect=[
+                json.dumps(primary).encode(), TimeoutError('main'), TimeoutError('fork')]) as read:
+            self.check()
+        self.assertEqual([c.args[0] for c in read.call_args_list], [url for _, url in SOURCES])
+        self.assertEqual(self.states[-1][0], 'incomplete')
+        self.assertEqual([e['source'] for e in self.states[-1][1]['sources']], ['github', 'fork'])
+
+    def test_gitee_match_and_github_timeout_still_use_newer_fork(self):
+        self.install_current()
+        newer, archive = self.newer()
+        client = ReleaseClient()
+        self.updater.client_factory = lambda: client
+        def metadata(release):
+            return json.dumps([{'tag_name': 'v'+release.version, 'assets': [
+                {'name': release.name, 'url': release.url, 'digest': 'sha256:'+release.sha256}]}]).encode()
+        with patch.object(client, '_bytes', side_effect=[
+                metadata(self.release), TimeoutError('main'), metadata(newer)]), patch.object(
+                client, 'download', side_effect=lambda r, dest, cancel: dest.write_bytes(archive.read_bytes())):
+            self.check()
+        self.assertEqual(self.states[-1][0], 'ready')
+        self.assertEqual(self.states[-1][1]['source'], 'fork')
+
+    def test_incomplete_check_keeps_previously_downloaded_newer_update(self):
+        self.install_current()
+        newer, archive = self.newer()
+        client = ReleaseClient()
+        self.updater.client_factory = lambda: client
+        with patch.object(client, 'candidates', return_value=iter([newer])), patch.object(
+                client, 'download', side_effect=lambda r, dest, cancel: dest.write_bytes(archive.read_bytes())):
+            self.check()
+        self.assertEqual(self.states[-1][0], 'ready')
+        self.states.clear()
+        offline = ReleaseClient()
+        self.updater.client_factory = lambda: offline
+        offline.errors = [{'source': source, 'stage': 'release_list'} for source in ('github', 'fork')]
+        with patch.object(offline, 'candidates', return_value=iter([self.release])):
+            self.check()
+        self.assertEqual(self.states[-1][0], 'ready')
+        self.assertEqual(self.states[-1][1]['version'], newer.version)
+        self.assertEqual(self.states[-1][1]['source'], 'cache')
 
     def test_current_primary_does_not_hide_newer_github_release(self):
         self.install_current()

@@ -21,6 +21,55 @@ IMPORT_SELECTION_DEFAULTS = {
 }
 
 VISUAL_SECTIONS = ('visual_flash', 'visual_kill', 'visual_death')
+BACKGROUND_KEYS = ('bg_path', 'bg_scale', 'bg_bright', 'bg_blur')
+
+
+def _event_key(rule):
+    """Match runtime targets, including legacy global and weapon-specific kills."""
+    kind = rule.get('event')
+    weapon = rule.get('weapon', '')
+    if kind == 'kill' and weapon.startswith('weapon_'):
+        kind = 'weapon_kill'
+    if kind in ('kill', 'awp_result', 'player_death'):
+        weapon = ''
+    elif kind == 'headshot' and weapon in ('', '全局事件', '所有枪械'):
+        weapon = 'all_weapons'
+    return kind, 'weapon_p2000' if weapon == 'weapon_hkp2000' else weapon
+
+
+def _append_events(local, incoming, conflict):
+    if conflict == 'both':
+        return local + incoming
+    existing = {_event_key(rule) for rule in local}
+    additions = [rule for rule in incoming if _event_key(rule) not in existing]
+    if conflict == 'skip':
+        return local + additions
+    if conflict != 'replace':
+        raise ValueError('未知的重复事件处理方式')
+    # Replace each matching group at its original position. A profile can
+    # deliberately contain several clips bound to the same trigger.
+    replacements = {}
+    for rule in incoming:
+        replacements.setdefault(_event_key(rule), []).append(rule)
+    merged = []
+    for rule in local:
+        key = _event_key(rule)
+        merged.extend(replacements.get(key, [rule]))
+        replacements[key] = []
+    return merged + additions
+
+
+def _has_background(config, archive):
+    path = config.get('bg_path')
+    if not isinstance(path, str) or not path:
+        return False
+    path = path.replace('\\', '/')
+    if ':' in path or '..' in path.split('/') or path.startswith('/'):
+        return False
+    try:
+        return archive.getinfo(path).file_size > 0
+    except KeyError:
+        return False
 
 
 def visual_section(key):
@@ -473,12 +522,10 @@ class ConfigManager:
                     return sections
                 config_bytes = zipf.read("config.json")
                 imported_config = json.loads(config_bytes.decode('utf-8'))
+                sections['bg'] = _has_background(imported_config, zipf)
         except Exception:
             return sections
 
-        sections["bg"] = any(
-            key in imported_config for key in ["bg_path", "bg_scale", "bg_bright", "bg_blur"]
-        )
         sections["theme"] = "theme" in imported_config
         sections["video"] = any(
             key in imported_config for key in ["video_presets", "current_video", "current_video_path"]
@@ -500,18 +547,29 @@ class ConfigManager:
         if not any(sections[key] for key in VISUAL_SECTIONS) and (visual or 'launch_use_vulkan' in imported_config):
             for key in VISUAL_SECTIONS:
                 sections[key] = True
-        sections["gsi"] = any(
-            key in imported_config for key in ["gsi_events", "gsi_enabled"]
-        )
+        sections["gsi"] = isinstance(imported_config.get('gsi_events'), list) and bool(imported_config['gsi_events'])
         sections["go_pet"] = "go_pet" in imported_config
         sections['pet3d'] = 'pet3d' in imported_config or 'pet_type' in imported_config
         return sections
 
-    def export_config(self, export_zip_path, name, description="", selections=None):
+    def event_conflicts(self, zip_path):
+        with zipfile.ZipFile(zip_path) as archive:
+            incoming = json.loads(archive.read('config.json')).get('gsi_events', [])
+        local = {_event_key(rule) for rule in self.config.get('gsi_events', [])}
+        return sum(_event_key(rule) in local for rule in incoming)
+
+    def export_config(self, export_zip_path, name, description="", selections=None, *, events=None):
         import copy
         selections = profile_selections(selections)
 
         export_data = copy.deepcopy(self.config)
+        if selections['gsi'] and events is not None:
+            if not events:
+                return False, '请至少选择一个音效事件。'
+            export_data['gsi_events'] = copy.deepcopy(events)
+            export_data.pop('gsi_enabled', None)
+        if selections['gsi'] and sum(selections.values()) == 1:
+            export_data = {k: export_data[k] for k in ('gsi_events', 'gsi_enabled') if k in export_data}
         included_resources = []
 
         try:
@@ -669,12 +727,13 @@ class ConfigManager:
                     export_data.pop("pet_type", None)
 
                 # 7. bg_path
-                if selections.get("bg"):
-                    if export_data.get("bg_path"):
-                        included_resources.append("自定义软件背景")
-                        export_data["bg_path"] = _add_path(export_data.get("bg_path"), "bg")
+                background = export_data.get('bg_path')
+                if selections['bg'] and background and os.path.isfile(background) and os.path.getsize(background):
+                    included_resources.append("自定义软件背景")
+                    export_data["bg_path"] = _add_path(background, "bg")
                 else:
-                    export_data.pop("bg_path", None)
+                    for key in BACKGROUND_KEYS:
+                        export_data.pop(key, None)
 
                 # 8. theme
                 if selections.get("theme"):
@@ -726,26 +785,26 @@ class ConfigManager:
         except Exception as e:
             return False, f"导出失败: {str(e)}"
 
-    def import_config(self, import_zip_path, selections=None):
+    def import_config(self, import_zip_path, selections=None, *, event_mode='overwrite', conflict='skip'):
         extract_dir = os.path.join(self.work_dir, "imported", uuid.uuid4().hex[:8])
         os.makedirs(extract_dir, exist_ok=True)
         selected = profile_selections(selections, importing=True)
 
         try:
             with zipfile.ZipFile(import_zip_path, 'r') as zipf:
+                imported_config = json.loads(zipf.read('config.json').decode('utf-8'))
+                selected['bg'] &= _has_background(imported_config, zipf)
+                selected['go_pet'] &= isinstance(imported_config.get('go_pet'), dict)
+                selected['pet3d'] &= 'pet3d' in imported_config or 'pet_type' in imported_config
+                selected['gsi'] &= bool(imported_config.get('gsi_events'))
                 zipf.extractall(extract_dir)
-
-            config_file = os.path.join(extract_dir, "config.json")
-            if not os.path.exists(config_file):
-                return False, "压缩包内没有 config.json，格式不正确。"
-
-            with open(config_file, 'r', encoding='utf-8') as f:
-                imported_config = json.load(f)
 
             def _resolve_path(rel_path):
                 if not rel_path: return ""
                 rel_path = rel_path.replace("/", os.sep)
-                abs_path = os.path.join(extract_dir, rel_path)
+                abs_path = os.path.abspath(os.path.join(extract_dir, rel_path))
+                if os.path.commonpath([os.path.abspath(extract_dir), abs_path]) != os.path.abspath(extract_dir):
+                    return ""
                 return abs_path if os.path.exists(abs_path) else ""
 
             # 1. video_presets
@@ -768,13 +827,20 @@ class ConfigManager:
                 imported_config["current_font_path"] = _resolve_path(imported_config.get("current_font_path"))
 
             # 4. gsi_events
-            for e in imported_config.get("gsi_events", []):
+            incoming = imported_config.get("gsi_events", []) if selected['gsi'] else []
+            for e in incoming:
                 e["sound"] = _resolve_path(e.get("sound"))
                 if e.get("miss_sound"):
                     e["miss_sound"] = _resolve_path(e["miss_sound"])
                 if "sounds_1_5" in e:
                     for s in e["sounds_1_5"]:
                         s["path"] = _resolve_path(s.get("path"))
+            if incoming:
+                if event_mode == 'append':
+                    imported_config['gsi_events'] = _append_events(self.config.get('gsi_events', []), incoming, conflict)
+                    imported_config.pop('gsi_enabled', None)
+                elif event_mode != 'overwrite':
+                    raise ValueError('未知的音效导入方式')
 
             # 5. visual
             visual = imported_config.get("visual", {})
@@ -847,7 +913,7 @@ class ConfigManager:
                 imported_config.pop(key, None)
 
             keys_by_selection = {
-                "bg": ["bg_path", "bg_scale", "bg_bright", "bg_blur"],
+                "bg": BACKGROUND_KEYS,
                 "theme": ["theme"],
                 "video": ["video_presets", "current_video", "current_video_path"],
                 "sound": ["sound_presets", "current_sound", "current_sound_path"],

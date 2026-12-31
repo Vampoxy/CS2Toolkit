@@ -79,7 +79,10 @@ class AboutPage(QWidget):
 
         self.check_update_btn = PushButton("检查更新")
         layout.addWidget(self.check_update_btn, 0, Qt.AlignTop)
-        from app.ui.update_progress import UpdateProgressView
+        from app.ui.update_progress import UpdateProgressView, UpdateSourcesView
+        self.update_sources = UpdateSourcesView(self)
+        self.update_sources.hide()
+        layout.addWidget(self.update_sources, 0, Qt.AlignTop)
         self.update_progress=UpdateProgressView(self)
         self.update_progress.hide()
         layout.addWidget(self.update_progress,0,Qt.AlignTop)

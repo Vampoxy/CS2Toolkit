@@ -39,6 +39,89 @@ class UpdateProgressControllerTests(unittest.TestCase):
         self.assertEqual(self.states[-1][0],'ready')
 
 class UpdateProgressWidgetTests(unittest.TestCase):
+    def test_source_status_tracks_response_time_version_and_failure_type(self):
+        from app.ui.update_progress import UpdateSourcesView
+        view = UpdateSourcesView()
+        self.addCleanup(view.deleteLater)
+        view.apply('source_start', {'source':'gitee'})
+        self.assertIn('连接中', view.status['gitee'].text())
+        self.assertEqual(view.status['fork'].text(), '未查询')
+        view.apply('http_response', {'source':'gitee','stage':'release_list','elapsed_ms':125,'http_status':200})
+        view.apply('release_list_checked', {'source':'gitee','latest_applicable':'1.7.6'})
+        for text in ('已响应','125 ms','1.7.6'):
+            self.assertIn(text, view.status['gitee'].text())
+        view.apply('source_error', {'source':'github','error':'ReadTimeout'})
+        self.assertIn('超时', view.status['github'].text())
+        view.apply('source_error', {'source':'fork','http_status':403,'error':'HTTPError'})
+        self.assertIn('403', view.status['fork'].text())
+        view.apply('source_start', {'source':'gitee'})
+        self.assertEqual(view.status['github'].text(), '未查询')
+        self.assertEqual(view.status['fork'].text(), '未查询')
+
+    def test_nested_timeout_and_invalid_response_are_distinct_from_unqueried_sources(self):
+        from app.ui.update_progress import UpdateSourcesView
+        view = UpdateSourcesView()
+        self.addCleanup(view.deleteLater)
+        view.apply('source_start', {'source':'gitee'})
+        view.apply('source_error', {'source':'gitee', 'error':'ConnectionError',
+                                    'error_chain':[{'error':'ReadTimeoutError'}]})
+        self.assertIn('超时', view.status['gitee'].text())
+        view.apply('source_start', {'source':'github'})
+        view.apply('http_response', {'source':'github', 'stage':'release_list',
+                                    'elapsed_ms':47, 'http_status':200})
+        view.apply('source_error', {'source':'github', 'error':'JSONDecodeError'})
+        self.assertIn('响应异常', view.status['github'].text())
+        self.assertEqual(view.status['fork'].text(), '未查询')
+
+    def test_archive_error_after_successful_query_keeps_response_timing(self):
+        from app.ui.update_progress import UpdateSourcesView
+        view = UpdateSourcesView()
+        self.addCleanup(view.deleteLater)
+        view.apply('source_start', {'source':'gitee'})
+        view.apply('http_response', {'source':'gitee','stage':'release_list','elapsed_ms':73,'http_status':200})
+        view.apply('release_list_checked', {'source':'gitee','latest_applicable':'1.7.7'})
+        view.apply('http_response', {'source':'gitee','stage':'checksum','elapsed_ms':352,'http_status':200})
+        view.apply('archive_skip', {'source':'gitee','error':'ConnectTimeout'})
+        for text in ('73 ms', '1.7.7', '清单超时'):
+            self.assertIn(text, view.status['gitee'].text())
+        view.apply('release_candidate', {'source':'gitee'})
+        self.assertNotIn('超时', view.status['gitee'].text())
+
+    def test_source_notice_follows_auto_and_manual_checks_and_download_switch(self):
+        from PySide6.QtWidgets import QLabel
+        case = desktop.UpdateDesktopTests('test_manual_check_starts_same_updater_without_browser_dialog')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        window = case.window
+        for manual in (False, True):
+            window._update_manual = manual
+            window.auto_updater.diagnostic.emit('source_start', {'source':'gitee'})
+            bar = window._update_check_bar
+            self.assertIn('手动' if manual else '自动', bar.titleLabel.text())
+            labels = ' '.join(label.text() for label in bar.findChildren(QLabel))
+            for repo in ('clover23333/CS2-ToolKit', 'Vampoxy/CS2Toolkit', 'wdsj-cmd/CS2Toolkit'):
+                self.assertIn(repo, labels)
+            window.auto_updater.diagnostic.emit('source_error', {'source':'gitee','error':'ConnectTimeout'})
+            window.auto_updater.diagnostic.emit('source_start', {'source':'github'})
+            self.assertIs(window._update_check_bar, bar)
+            self.assertIn('超时', window.about_tab.update_sources.status['gitee'].text())
+            window._update_status('current', {'source':'github','version':'1.7.7'})
+            self.assertIsNone(window._update_check_bar)
+        window.auto_updater.diagnostic.emit('source_start', {'source':'gitee'})
+        window._update_check_bar.close()
+        desktop.gsi_fixture.APP.processEvents()
+        window.auto_updater.diagnostic.emit('source_start', {'source':'github'})
+        self.assertIn('连接中', window.about_tab.update_sources.status['github'].text())
+        with patch.object(window.tray_icon, 'showMessage'):
+            window._update_status('downloading', {'version':'1.7.7','source':'github'})
+            self.assertIn('Vampoxy', window._update_download_progress.label.text())
+            window._update_status('fallback', {'source':'github','error':'ReadTimeout'})
+            window._update_status('downloading', {'version':'1.7.7','source':'fork'})
+            self.assertIn('wdsj-cmd', window._update_download_progress.label.text())
+            self.assertIn('超时', window.about_tab.update_sources.status['github'].text())
+            window._update_status('ready', {'source':'fork','version':'1.7.7'})
+            self.assertIn('wdsj-cmd', window.about_tab.update_progress.label.text())
+
     def test_known_size_shows_percentage_and_unknown_size_is_indeterminate(self):
         from app.ui.update_progress import UpdateProgressView
         widget=UpdateProgressView();self.addCleanup(widget.deleteLater)

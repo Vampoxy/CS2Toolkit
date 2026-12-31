@@ -1,5 +1,5 @@
 from PySide6.QtCore import Qt, Slot
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog
 from qfluentwidgets import (ScrollArea, ExpandLayout, SettingCardGroup,
                             SettingCard, SwitchButton, ComboBox, FluentIcon as FIF,
                             setTheme, Theme, PushButton, Slider, BodyLabel, MessageBoxBase, SubtitleLabel, LineEdit, CheckBox, PrimaryPushButton)
@@ -145,7 +145,7 @@ class MyComboBoxSettingCard(SettingCard):
         self.hBoxLayout.addSpacing(16)
 
 class ExportConfigDialog(MessageBoxBase):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, selected_count=0):
         super().__init__(parent)
         self.titleLabel = SubtitleLabel('导出配置', self)
         self.viewLayout.addWidget(self.titleLabel)
@@ -164,24 +164,35 @@ class ExportConfigDialog(MessageBoxBase):
         self.checkboxes = {}
         options = IMPORT_OPTION_LABELS
 
-        for key, label in options.items():
+        grid = QGridLayout()
+        self.viewLayout.addLayout(grid)
+        for i, (key, label) in enumerate(options.items()):
             cb = CheckBox(label, self)
             cb.setChecked(True)
-            self.viewLayout.addWidget(cb)
+            cb.stateChanged.connect(self._validate)
+            grid.addWidget(cb, i // 2, i % 2)
             self.checkboxes[key] = cb
 
+        self.selected_only = CheckBox(f'实时音效仅导出已勾选的 {selected_count} 个事件', self)
+        self.selected_only.setChecked(bool(selected_count))
+        self.viewLayout.addWidget(self.selected_only)
+        self.selected_only.setVisible(bool(selected_count))
+        self.checkboxes['gsi'].toggled.connect(self.selected_only.setEnabled)
+        self.yesButton.setText('导出')
+        self.cancelButton.setText('取消')
         self.widget.setMinimumWidth(350)
         self.yesButton.setDisabled(True)
 
-    def _validate(self, text):
-        self.yesButton.setDisabled(not bool(text.strip()))
+    def _validate(self, *_):
+        self.yesButton.setEnabled(bool(self.name_input.text().strip()) and
+                                  any(cb.isChecked() for cb in self.checkboxes.values()))
 
     def get_data(self):
         selections = {k: cb.isChecked() for k, cb in self.checkboxes.items()}
         return self.name_input.text().strip(), self.desc_input.text().strip(), selections
 
 class ImportConfirmDialog(MessageBoxBase):
-    def __init__(self, meta, available_sections=None, parent=None):
+    def __init__(self, meta, available_sections=None, parent=None, *, conflicts=0):
         super().__init__(parent)
         self.titleLabel = SubtitleLabel('确认导入配置', self)
         self.viewLayout.addWidget(self.titleLabel)
@@ -191,28 +202,71 @@ class ImportConfirmDialog(MessageBoxBase):
         desc = meta.get("description", "无描述信息")
         available_sections = available_sections or {}
 
-        self.viewLayout.addWidget(BodyLabel(f"配置名称: {name}"))
-        self.viewLayout.addWidget(BodyLabel(f"配置描述: {desc}"))
+        for text in (f"配置名称  {name}", f"配置描述  {desc or '无'}"):
+            label = BodyLabel(text)
+            label.setTextFormat(Qt.PlainText)
+            label.setWordWrap(True)
+            label.setMaximumWidth(510)
+            label.setMaximumHeight(44)
+            self.viewLayout.addWidget(label)
 
-        self.viewLayout.addWidget(BodyLabel("请选择要导入的配置项:"))
+        self.viewLayout.addWidget(BodyLabel("请选择要导入的配置项" if any(available_sections.values())
+                                           else "此配置包没有可导入的项目。"))
+        grid = QGridLayout()
+        self.viewLayout.addLayout(grid)
+        index = 0
         for key, label in IMPORT_OPTION_LABELS.items():
             cb = CheckBox(label, self)
             is_available = bool(available_sections.get(key, available_sections.get('visual', False) if key in VISUAL_SECTIONS else False))
             cb.setChecked(is_available)
             cb.setEnabled(is_available)
             cb.stateChanged.connect(self._validate)
-            self.viewLayout.addWidget(cb)
+            if is_available:
+                grid.addWidget(cb, index // 2, index % 2)
+                index += 1
+            else:
+                cb.hide()
             self.checkboxes[key] = cb
 
-        warning = BodyLabel("导入将覆盖当前对应的设置，是否继续？")
-        warning.setStyleSheet("color: #d40000; margin-top: 10px;")
-        self.viewLayout.addWidget(warning)
+        self.conflicts = conflicts
+        self.mode_combo = ComboBox(self)
+        self.mode_combo.addItems(['追加导入音效事件', '覆盖全部音效事件'])
+        self.conflict_combo = ComboBox(self)
+        self.conflict_combo.addItems(['保留本地，跳过重复项', '用包内事件替换重复项', '两者都保留'])
+        self.conflict_label = BodyLabel(f'有 {conflicts} 个事件与本地的武器和触发条件相同')
+        self.warning = BodyLabel()
+        self.warning.setWordWrap(True)
+        for widget in (self.mode_combo, self.conflict_label, self.conflict_combo, self.warning):
+            self.viewLayout.addWidget(widget)
+        self.mode_combo.currentIndexChanged.connect(self._validate)
+        self.conflict_combo.currentIndexChanged.connect(self._validate)
+        self.yesButton.setText('导入')
+        self.cancelButton.setText('取消')
 
         self.widget.setMinimumWidth(350)
         self._validate()
 
     def _validate(self):
         self.yesButton.setDisabled(not any(cb.isChecked() for cb in self.checkboxes.values()))
+        audio = self.checkboxes['gsi'].isChecked()
+        append = self.mode_combo.currentIndex() == 0
+        self.mode_combo.setVisible(audio)
+        for widget in (self.conflict_label, self.conflict_combo):
+            widget.setVisible(bool(audio and append and self.conflicts))
+        warnings = []
+        if audio and not append:
+            warnings.append('覆盖会清空当前音效事件列表，再导入包内事件。')
+        elif audio and self.conflicts and self.conflict_combo.currentIndex() == 2:
+            warnings.append('重复项将追加到末尾，部分事件只播放首条匹配的音效。')
+        if any(cb.isChecked() for k, cb in self.checkboxes.items() if k != 'gsi'):
+            warnings.append('选中的其他配置将覆盖本地对应设置。' if audio else '选中的配置将覆盖本地对应设置。')
+        self.warning.setText('\n'.join(warnings))
+        self.warning.setVisible(bool(warnings))
+        self.widget.adjustSize()
+
+    def event_options(self):
+        return dict(event_mode=('append', 'overwrite')[self.mode_combo.currentIndex()],
+                    conflict=('skip', 'replace', 'both')[self.conflict_combo.currentIndex()])
 
     def get_selections(self):
         return {key: cb.isChecked() for key, cb in self.checkboxes.items()}
@@ -691,13 +745,15 @@ class SettingPage(ScrollArea):
         self._set_windows_auto_start(is_checked)
 
     def _on_export_config(self):
-        dialog = ExportConfigDialog(self)
+        selected = self.parent_window.integrated_sound_page.selected_events()
+        dialog = ExportConfigDialog(self.window(), selected_count=len(selected))
         if dialog.exec():
             name, desc, selections = dialog.get_data()
             default_path = os.path.join(self.config_manager.configs_dir, f"{name}.zip")
             path, _ = QFileDialog.getSaveFileName(self, "导出配置", default_path, "ZIP 压缩包 (*.zip)")
             if path:
-                success, msg = self.config_manager.export_config(path, name, desc, selections)
+                events = selected if selections['gsi'] and dialog.selected_only.isChecked() else None
+                success, msg = self.config_manager.export_config(path, name, desc, selections, events=events)
                 if success:
                     # 如果用户选择保存到别的地方，我们也保存一份到 configs_dir 以便快捷切换
                     if os.path.dirname(os.path.abspath(path)) != os.path.abspath(self.config_manager.configs_dir):
@@ -711,6 +767,17 @@ class SettingPage(ScrollArea):
                 else:
                     self.parent_window.show_error("导出失败", msg)
 
+    def _confirm_import(self, path):
+        sections = self.config_manager.get_importable_sections(path)
+        try:
+            conflicts = self.config_manager.event_conflicts(path) if sections['gsi'] else 0
+        except (ValueError, TypeError, AttributeError, OSError, KeyError):
+            self.parent_window.show_error("导入失败", "无法读取包内音效事件，请检查配置包。")
+            return None
+        dialog = ImportConfirmDialog(self.config_manager.get_zip_meta(path), sections,
+                                     self.window(), conflicts=conflicts)
+        return dialog if dialog.exec() else None
+
     def _on_import_config(self):
         path, _ = QFileDialog.getOpenFileName(self, "导入配置", "", "ZIP 压缩包 (*.zip)")
         if path:
@@ -718,10 +785,8 @@ class SettingPage(ScrollArea):
                 self.parent_window.show_error("导入失败", "这不是有效的CS2Toolkit配置包。")
                 return
 
-            meta = self.config_manager.get_zip_meta(path)
-            available_sections = self.config_manager.get_importable_sections(path)
-            dialog = ImportConfirmDialog(meta, available_sections, self)
-            if dialog.exec():
+            dialog = self._confirm_import(path)
+            if dialog:
                 selections = dialog.get_selections()
                 import shutil
                 dest_path = os.path.join(self.config_manager.configs_dir, os.path.basename(path))
@@ -736,7 +801,7 @@ class SettingPage(ScrollArea):
                         print(f"复制配置文件失败: {e}")
                         dest_path = path
 
-                self._apply_config_zip(dest_path, selections)
+                self._apply_config_zip(dest_path, selections, **dialog.event_options())
                 self._load_quick_switch_configs()
 
     def _on_quick_switch(self):
@@ -744,17 +809,15 @@ class SettingPage(ScrollArea):
         if idx >= 0:
             zip_path = self.quickSwitchCard.comboBox.itemData(idx)
             if zip_path and os.path.exists(zip_path):
-                meta = self.config_manager.get_zip_meta(zip_path)
-                available_sections = self.config_manager.get_importable_sections(zip_path)
-                dialog = ImportConfirmDialog(meta, available_sections, self)
-                if dialog.exec():
-                    self._apply_config_zip(zip_path, dialog.get_selections())
+                dialog = self._confirm_import(zip_path)
+                if dialog:
+                    self._apply_config_zip(zip_path, dialog.get_selections(), **dialog.event_options())
             else:
                 self.parent_window.show_error("错误", "配置文件不存在。")
                 self._load_quick_switch_configs()
 
-    def _apply_config_zip(self, zip_path, selections=None):
-        success, msg = self.config_manager.import_config(zip_path, selections)
+    def _apply_config_zip(self, zip_path, selections=None, **event_options):
+        success, msg = self.config_manager.import_config(zip_path, selections, **event_options)
         if success:
             self.parent_window.show_success("导入成功", "配置导入成功，界面即将刷新。")
             selections = selections or {}

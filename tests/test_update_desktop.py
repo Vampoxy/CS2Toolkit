@@ -16,6 +16,32 @@ class UpdateDesktopTests(unittest.TestCase):
     setUp = gsi_fixture.GsiAutoSyncIntegrationTests.setUp
     close_window = gsi_fixture.GsiAutoSyncIntegrationTests.close_window
 
+    def test_about_and_manual_download_use_new_owner(self):
+        from PySide6.QtWidgets import QLabel
+        repo = 'https://github.com/Vampoxy/CS2Toolkit'
+        self.assertTrue(any(f'href="{repo}"' in label.text()
+                            for label in self.window.about_tab.findChildren(QLabel)))
+        with patch('app.ui.diagnostic_actions.QDesktopServices.openUrl', return_value=True) as opened:
+            self.window.diagnostic_actions.open_downloads()
+        self.assertEqual(opened.call_args.args[0].toString(), repo + '/releases')
+
+    def test_manual_partial_check_does_not_claim_up_to_date(self):
+        self.window._update_manual = True
+        with patch.object(self.window, 'show_info') as notice:
+            self.window._update_status('incomplete', {'version': '1.7.6'})
+        notice.assert_called_once()
+        self.assertIn('GitHub', notice.call_args.args[1])
+        self.assertIn('Gitee', notice.call_args.args[1])
+        self.assertFalse(self.window._update_manual)
+
+    def test_manual_current_check_identifies_unreachable_source(self):
+        self.window._update_manual = True
+        with patch.object(self.window, 'show_info') as notice:
+            self.window._update_status('current', {'version': '1.7.7', 'source': 'gitee',
+                'sources': [{'source': 'github', 'stage': 'release_list'}]})
+        self.assertIn('GitHub 主仓库', notice.call_args.args[1])
+        self.assertNotIn('备用仓库', notice.call_args.args[1])
+
     def test_manual_check_starts_same_updater_without_browser_dialog(self):
         self.assertTrue(hasattr(self.window, 'auto_updater'))
         with patch.object(self.window.auto_updater, 'start', return_value=True) as start:

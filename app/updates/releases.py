@@ -14,10 +14,14 @@ from .package import UpdateError, version_key
 from app.logic.diagnostic_bundle import error_details, sanitize_details, safe_url
 
 
+GITHUB_REPOSITORY = 'Vampoxy/CS2Toolkit'
+GITEE_REPOSITORY = 'clover23333/CS2-ToolKit'
+FORK_REPOSITORY = 'wdsj-cmd/CS2Toolkit'
+REPOSITORY_URL = f'https://github.com/{GITHUB_REPOSITORY}'
 SOURCES = (
-    ('gitee', 'https://gitee.com/api/v5/repos/clover23333/CS2-ToolKit/releases?per_page=10'),
-    ('github', 'https://api.github.com/repos/clover-233/CS2Toolkit/releases?per_page=10'),
-    ('fork', 'https://api.github.com/repos/wdsj-cmd/CS2Toolkit/releases?per_page=10'),
+    ('gitee', f'https://gitee.com/api/v5/repos/{GITEE_REPOSITORY}/releases?per_page=10'),
+    ('github', f'https://api.github.com/repos/{GITHUB_REPOSITORY}/releases?per_page=10'),
+    ('fork', f'https://api.github.com/repos/{FORK_REPOSITORY}/releases?per_page=10'),
 )
 HEX = re.compile(r'^[0-9a-fA-F]{64}$')
 MAX_ARCHIVE = 1024 * 1024 * 1024
@@ -222,7 +226,7 @@ class ReleaseClient:
         return Release(source, version, name, parts[0].url, info['sha256'].lower(),
                        info['build_id'].lower(), tuple(parts))
 
-    def candidates(self, current_version):
+    def candidates(self, current_version, *, lists_only=False):
         current = version_key(current_version)
         allow_preview = bool(re.search(r'alpha|beta|bate|rc', current_version, re.I))
         self.errors.clear()
@@ -245,9 +249,17 @@ class ReleaseClient:
                     except ValueError:
                         continue
                     preview = item.get('prerelease') or re.search(r'alpha|beta|bate|rc', version, re.I)
-                    if key >= current and (allow_preview or not preview):
+                    if allow_preview or not preview:
                         releases.append((key, version, item))
-                for _, version, item in sorted(releases, key=lambda x: x[0], reverse=True):
+                releases.sort(key=lambda x: x[0], reverse=True)
+                latest = releases[0][1] if releases else None
+                releases = [r for r in releases if r[0] >= current]
+                self._debug('release_list_checked', current_version=current_version,
+                            latest_release=latest,
+                            latest_applicable=releases[0][1] if releases else None)
+                if lists_only:
+                    continue
+                for _, version, item in releases:
                     assets = self._assets(item)
                     archives = [a for a in assets if isinstance(a.get('name'), str)
                                 and a['name'].lower().startswith('cs2toolkit')

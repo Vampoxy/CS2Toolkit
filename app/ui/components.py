@@ -267,7 +267,8 @@ class EventConfigWidget(QWidget):
         layout.addWidget(self.when_label)
         layout.addWidget(self.weapon_name_input, 1)
         layout.addWidget(self.event_type_combo)
-        layout.addWidget(BodyLabel("时，播放"))
+        self.play_caption = BodyLabel("时，播放")
+        layout.addWidget(self.play_caption)
         layout.addWidget(self.sound_path_label, 1)
         self.volume_caption = BodyLabel("音量:")
         layout.addWidget(self.volume_caption)
@@ -276,6 +277,34 @@ class EventConfigWidget(QWidget):
         layout.addWidget(self.test_btn)
         layout.addWidget(self.edit_btn)
         layout.addWidget(self.delete_btn)
+        self.sound_path_label.setMinimumWidth(64)
+        self.weapon_name_input.setMinimumWidth(86)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_row()
+
+    def _fit_row(self):
+        compact = self.width() < 750
+        self.when_label.setVisible(not compact and not self.weapon_name_input.isHidden())
+        self.play_caption.setVisible(not compact)
+        self.volume_caption.setVisible(not compact and not self.volume_slider.isHidden())
+        self.volume_slider.setFixedWidth(58 if compact else 80)
+        self.volume_label.setToolTip(self.volume_caption.text().rstrip(':'))
+        if not self.weapon_name_input.hasFocus():
+            self.weapon_name_input.setCursorPosition(0)
+        self._fit_sound_text()
+
+    def _fit_sound_text(self):
+        if self.event_type_combo.currentIndex() == 8:
+            title = '设置 / 试听击杀与未击杀音效'
+        elif self.is_advanced:
+            title = '高阶配置' if self.width() < 750 else '高阶配置 (点击右侧编辑)'
+        else:
+            title = os.path.basename(self.sound_path) or '选择音效文件'
+        self.sound_path_label.setToolTip(self.sound_path or title)
+        available = max(40, self.sound_path_label.width() - 22)
+        self.sound_path_label.setText(self.sound_path_label.fontMetrics().elidedText(title, Qt.ElideRight, available))
 
     def set_on_change(self, callback):
         # 设置配置改变时的回调函数
@@ -288,8 +317,8 @@ class EventConfigWidget(QWidget):
         # 选择音效文件
         path, _ = QFileDialog.getOpenFileName(self, "选择音效文件", "", "音效文件 (*.mp3 *.wav)")
         if path:
-            self.sound_path_label.setText(os.path.basename(path))
             self.sound_path = path
+            self._fit_sound_text()
             if self.on_change:
                 self.on_change()
     
@@ -384,12 +413,6 @@ class EventConfigWidget(QWidget):
             self._set_volume(self._basic_volume)
         self.sound_path_label.setEnabled(not self.is_advanced)
         self.volume_caption.setText('总音量:' if self.is_advanced else '音量:')
-        if paired:
-            self.sound_path_label.setText('设置 / 试听击杀与未击杀音效')
-        elif self.is_advanced:
-            self.sound_path_label.setText('高阶配置 (点击右侧编辑)')
-        else:
-            self.sound_path_label.setText(os.path.basename(self.sound_path) or '选择音效文件')
         if event in FIXED_EVENT_TARGETS:
             # 对于全局事件，设置武器名称为固定值并隐藏
             self.weapon_name_input.setCurrentText("全局事件")
@@ -415,6 +438,8 @@ class EventConfigWidget(QWidget):
             self.weapon_name_input.setEnabled(True)
             if self.weapon_name_input.currentText() == "全局事件":
                 self.weapon_name_input.setCurrentText("")
+
+        self._fit_row()
 
     def get_config(self):
         # 返回此小部件的配置字典

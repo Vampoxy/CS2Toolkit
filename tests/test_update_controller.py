@@ -87,6 +87,25 @@ class UpdateControllerTests(unittest.TestCase):
             self.updater.shutdown()
             launch.assert_not_called()
 
+    def test_route_preview_reads_only_lists_and_never_stages_an_update(self):
+        from app.updates.releases import ReleaseClient
+        manifest = write_package_manifest(self.install, '1.6.0', 'UserAlias.exe')
+        (self.install/'local-test-build.json').write_text(json.dumps({
+            'build_id':manifest['build_id'], 'preview_routes':True}))
+        client = ReleaseClient()
+        self.updater.client_factory = lambda:client
+        events = []
+        self.updater.diagnostic.connect(lambda key,info: events.append((key,info)))
+        with patch.object(client, '_bytes', return_value=b'[{"tag_name":"v1.7.7","assets":[]}]') as read, \
+                patch.object(client,'_assets') as assets, patch.object(client,'download') as download:
+            self.check()
+        self.assertEqual(read.call_count,3)
+        self.assertEqual([d['latest_applicable'] for e,d in events if e=='release_list_checked'],['1.7.7']*3)
+        self.assertEqual(self.states[-1][0], 'local_test')
+        assets.assert_not_called()
+        download.assert_not_called()
+        self.assertFalse((self.cache/'pending.json').exists())
+
     def test_marker_for_another_build_does_not_disable_normal_updates(self):
         write_package_manifest(self.install, '1.6.0', 'UserAlias.exe')
         (self.install/'local-test-build.json').write_text(json.dumps({'build_id': '0'*64}))

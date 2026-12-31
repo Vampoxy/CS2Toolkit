@@ -3,12 +3,12 @@ from PySide6.QtWidgets import (
     QPushButton, QSlider, QGroupBox, QGridLayout,
     QListWidgetItem, QMenu, QApplication, QFileDialog, QAbstractItemView
 )
-from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import Qt, Signal, QTimer, QSize, QItemSelectionModel
+from PySide6.QtGui import QIcon, QMouseEvent
 from qfluentwidgets import (
     FluentIcon as FIF, PushButton, ComboBox, Slider,
     TitleLabel, SubtitleLabel, BodyLabel, InfoBar, InfoBarPosition,
-    SwitchButton, ListWidget, PrimaryPushButton, SimpleCardWidget, MessageBox
+    SwitchButton, ListWidget, PrimaryPushButton, SimpleCardWidget, MessageBox, CheckBox
 )
 import os
 from ..logic.killconfirm_bridge import owns_kills
@@ -28,6 +28,16 @@ _builtin_print = print
 def print(*args, **kwargs):
     if DEBUG_GSI_LOG:
         _builtin_print(*args, **kwargs)
+
+
+class SoundEventList(ListWidget):
+    def selectionCommand(self, index, event=None):
+        # Qt's ExtendedSelection normally collapses a selection on release,
+        # including clicks propagated by controls embedded in each row.
+        if (isinstance(event, QMouseEvent) and self.selectionModel().hasSelection()
+                and not event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)):
+            return QItemSelectionModel.NoUpdate
+        return super().selectionCommand(index, event)
 
 
 class IntegratedSoundPage(QWidget):
@@ -114,9 +124,16 @@ class IntegratedSoundPage(QWidget):
         realtime_layout.setSpacing(15)
 
         # 事件配置
-        realtime_layout.addWidget(SubtitleLabel("事件配置"))
+        header = QHBoxLayout()
+        header.addWidget(SubtitleLabel("事件配置"))
+        header.addStretch()
+        self.selection_label = BodyLabel()
+        header.addWidget(self.selection_label)
+        self.select_all_btn = PushButton("全选")
+        header.addWidget(self.select_all_btn)
+        realtime_layout.addLayout(header)
 
-        self.event_list = ListWidget()
+        self.event_list = SoundEventList()
         self.event_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.event_list.customContextMenuRequested.connect(self.show_event_context_menu)
         self.event_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -131,11 +148,13 @@ class IntegratedSoundPage(QWidget):
         # 事件操作按钮
         add_event_layout = QHBoxLayout()
         self.save_events_btn = PushButton("保存配置")
+        self.export_selected_btn = PushButton("导出选中")
         self.delete_selected_btn = PushButton("删除选中")
         self.delete_selected_btn.setEnabled(False)
         self.add_event_btn = PrimaryPushButton("添加新事件")
         add_event_layout.addStretch()
         add_event_layout.addWidget(self.save_events_btn)
+        add_event_layout.addWidget(self.export_selected_btn)
         add_event_layout.addWidget(self.delete_selected_btn)
         add_event_layout.addWidget(self.add_event_btn)
         realtime_layout.addLayout(add_event_layout)
@@ -149,6 +168,8 @@ class IntegratedSoundPage(QWidget):
         # 实时音效信号
         self.add_event_btn.clicked.connect(self.show_add_event_dialog)
         self.save_events_btn.clicked.connect(self.save_events)
+        self.select_all_btn.clicked.connect(self._toggle_all)
+        self.export_selected_btn.clicked.connect(self.export_selected_events)
         self.delete_selected_btn.clicked.connect(self.delete_selected_events)
 
     # ==================== 实时音效相关方法 ====================
@@ -173,14 +194,7 @@ class IntegratedSoundPage(QWidget):
             if config:
                 if config.get('event') in ('kill', 'weapon_kill'):
                     set_scheme(self.config_manager, 'custom')
-                # 保存新事件配置到config_manager
-                events = self.config_manager.config.get('gsi_events', [])
-                events.append(config)
-                self.config_manager.config['gsi_events'] = events
-                self.config_manager.save_config()
-
-                # 重新加载事件列表以正确分类新事件
-                self.load_events()
+                self._append_event(config)
 
                 InfoBar.success(
                     title="添加成功",
@@ -191,6 +205,15 @@ class IntegratedSoundPage(QWidget):
                     duration=2000,
                     parent=self
                 )
+
+    def _append_event(self, config):
+        if self.event_list.count() == 1 and not hasattr(self.event_list.itemWidget(self.event_list.item(0)), 'get_config'):
+            self.event_list.clear()
+        self.add_new_event_widget(config)
+        self.save_events(silent=True)
+        self._update_selection_actions()
+        self.event_list.doItemsLayout()
+        self.event_list.scrollToBottom()
 
     def add_new_event_widget(self, config=None, enable_change_callback=True):
         # 添加新的事件配置组件
@@ -203,7 +226,13 @@ class IntegratedSoundPage(QWidget):
         widget = EventConfigWidget(parent=None, on_delete=self.delete_event_widget, on_change=on_change, on_edit=self.edit_event_widget)
         if config:
             widget.set_config(config)
-        item.setSizeHint(widget.sizeHint())
+        widget.selection_box = CheckBox(widget)
+        widget.selection_box.setAccessibleName('选择音效事件')
+        widget.selection_box.setFixedWidth(22)
+        widget.layout().insertWidget(0, widget.selection_box)
+        widget.layout().setSpacing(4)
+        widget.selection_box.clicked.connect(lambda checked: item.setSelected(checked))
+        item.setSizeHint(QSize(0, widget.sizeHint().height()))
         self.event_list.addItem(item)
         self.event_list.setItemWidget(item, widget)
 
@@ -242,8 +271,12 @@ class IntegratedSoundPage(QWidget):
                 self.event_list.takeItem(i)
                 break
         self.save_events()
-        # 重新加载事件列表以更新分类显示
-        self.load_events()
+        self._after_delete()
+
+    def _after_delete(self):
+        if not self.event_list.count():
+            self._add_empty_hint()
+        self._update_selection_actions()
 
     def _selected_event_items(self):
         selected_items = []
@@ -251,17 +284,55 @@ class IntegratedSoundPage(QWidget):
             widget = self.event_list.itemWidget(item)
             if hasattr(widget, 'get_config'):
                 selected_items.append(item)
-        return selected_items
+        return sorted(selected_items, key=self.event_list.row)
+
+    def selected_events(self):
+        return [self.event_list.itemWidget(item).get_config() for item in self._selected_event_items()]
+
+    def _toggle_all(self):
+        if len(self._selected_event_items()) == self.event_list.count():
+            self.event_list.clearSelection()
+        else:
+            self.event_list.selectAll()
+
+    def export_selected_events(self):
+        events = self.selected_events()
+        if not events:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, '导出选中的音效事件',
+            os.path.join(self.config_manager.configs_dir, '音效事件.zip'), 'ZIP 压缩包 (*.zip)')
+        if not path:
+            return
+        ok, msg = self.config_manager.export_config(path, os.path.splitext(os.path.basename(path))[0],
+                                                   selections={'gsi': True}, events=events)
+        if ok:
+            if hasattr(self.parent, 'setting_tab'):
+                self.parent.setting_tab._load_quick_switch_configs()
+            InfoBar.success('导出成功', f'已导出 {len(events)} 个音效事件', parent=self)
+        else:
+            InfoBar.error('导出失败', msg, parent=self)
 
     def _update_selection_actions(self):
-        self.delete_selected_btn.setEnabled(bool(self._selected_event_items()))
+        count = len(self._selected_event_items())
+        total = 0
+        for i in range(self.event_list.count()):
+            item = self.event_list.item(i)
+            widget = self.event_list.itemWidget(item)
+            if hasattr(widget, 'selection_box'):
+                widget.selection_box.setChecked(item.isSelected())
+                total += 1
+        self.selection_label.setText(f'已选 {count} / {total}')
+        self.select_all_btn.setEnabled(bool(total))
+        self.select_all_btn.setText('取消全选' if count and count == total else '全选')
+        self.delete_selected_btn.setEnabled(bool(count))
+        self.export_selected_btn.setEnabled(bool(count))
 
     def delete_selected_events(self):
         selected_items = self._selected_event_items()
         if not selected_items:
             InfoBar.warning(
                 title="未选择事件",
-                content="请先按住 Ctrl 或 Shift 选择需要删除的事件。",
+                content="请先勾选需要删除的事件。",
                 orient=Qt.Horizontal,
                 isClosable=True,
                 position=InfoBarPosition.TOP,
@@ -282,7 +353,7 @@ class IntegratedSoundPage(QWidget):
             self.event_list.takeItem(index)
 
         self.save_events(silent=True)
-        self.load_events()
+        self._after_delete()
         InfoBar.success(
             title="删除成功",
             content=f"已删除 {count} 个事件。",
@@ -312,9 +383,6 @@ class IntegratedSoundPage(QWidget):
         self.config_manager.save_config()
 
         if not silent:
-            # 重新加载列表以确保分类正确，且UI状态与保存的数据一致
-            self.load_events()
-
             InfoBar.success(
                 title="保存成功",
                 content=f"已保存 {len(events)} 个音效事件配置",
@@ -353,13 +421,7 @@ class IntegratedSoundPage(QWidget):
         config = widget.get_config()
 
         if self.config_manager:
-            events = self.config_manager.config.get('gsi_events', [])
-            events.append(config)
-            self.config_manager.config['gsi_events'] = events
-            self.config_manager.save_config()
-
-            # 重新加载事件列表以正确分类新事件
-            self.load_events()
+            self._append_event(config)
 
         InfoBar.success("复制成功", "已成功复制该事件。", parent=self)
 

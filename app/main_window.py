@@ -6,7 +6,8 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QListWidgetItem
 from PySide6.QtCore import Qt, QTimer, Signal, QObject
 from PySide6.QtGui import QImage, QIcon, QDesktopServices
 from PySide6.QtCore import QUrl
-from qfluentwidgets import (setTheme, Theme, InfoBar, FluentWindow, NavigationItemPosition,
+from shiboken6 import isValid
+from qfluentwidgets import (setTheme, Theme, InfoBar, InfoBarIcon, FluentWindow, NavigationItemPosition,
                            MessageBox, FluentIcon as FIF, setThemeColor, CheckBox, MessageBoxBase, SubtitleLabel, BodyLabel)
 from PySide6.QtGui import QColor, QAction, QPixmap, QPainter, QImage
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QLabel, QGraphicsBlurEffect
@@ -29,6 +30,8 @@ from app.logic.pet3d_manager import Pet3DManager
 from app.logic.pet3d import models_store as pet3d_models
 from app.logic.launch_manager import LaunchManager
 from app.updates.controller import AutoUpdater
+from app.updates.releases import REPOSITORY_URL
+from app.ui.update_progress import UpdateProgressView, UpdateSourcesView, source_name
 from app.logic.diagnostic_bundle import sanitize_details
 from app.ui.diagnostic_actions import DiagnosticActions
 from app.ui.numeric_wheel import install_numeric_wheel_guard
@@ -49,9 +52,9 @@ class CS2Tool(FluentWindow):
     def __init__(self):
         super().__init__()
         install_numeric_wheel_guard()
-        self.version = "1.7.7"
+        self.version = "1.7.8"
         self._last_received_flash = None
-        self.repo_url = "https://github.com/clover-233/CS2Toolkit"
+        self.repo_url = REPOSITORY_URL
         self.is_dark_mode = False
         self._force_quit = False
         self.config_manager = ConfigManager()
@@ -119,6 +122,8 @@ class CS2Tool(FluentWindow):
         self._update_download_notice = False
         self._update_ready_notice = False
         self._update_download_bar = None
+        self._update_check_bar = None
+        self._update_result_bar = None
 
         self.bg_label = QLabel(self)
         self.bg_label.lower()
@@ -1136,25 +1141,60 @@ class CS2Tool(FluentWindow):
 
     def _update_diagnostic(self, event, details):
         record('auto_update_' + event, **sanitize_details(details))
+        routes = self.about_tab.update_sources
+        if event == 'source_start':
+            if details.get('source') == 'gitee':
+                previous = self._update_result_bar
+                self._update_result_bar = None
+                if previous is not None and isValid(previous):
+                    previous.close()
+                self.about_tab.update_progress.hide()
+                bar = InfoBar(InfoBarIcon.INFORMATION, '手动检查更新' if self._update_manual else '自动检查更新',
+                              '', parent=self, duration=-1, orient=Qt.Vertical)
+                self._update_check_bar = bar
+                panel = UpdateSourcesView(bar)
+                panel.setMinimumWidth(460)
+                routes.statusChanged.connect(panel.set_status)
+                bar.addWidget(panel)
+                bar.adjustSize()
+                bar.show()
+            elif self._update_download_notice:
+                self._update_progress(dict(details, stage='checking'))
+        routes.apply(event, details)
 
     def _update_progress(self,details):
         self.about_tab.update_progress.apply(details)
         view=getattr(self,'_update_download_progress',None)
-        if view is not None:
-            from shiboken6 import isValid
-            if isValid(view) and view.isVisible():
-                view.apply(details)
+        if view is not None and isValid(view):
+            view.apply(details)
 
     def _update_status(self, state, details):
         record('auto_update_' + state, **sanitize_details(details))
+        if state in ('downloading', 'ready', 'current', 'incomplete', 'no_release', 'failed', 'source_mode', 'local_test'):
+            bar = self._update_check_bar
+            self._update_check_bar = None
+            if bar is not None and isValid(bar):
+                if state == 'local_test' or (not self._update_manual and state in ('current', 'incomplete', 'no_release')):
+                    self._update_result_bar = bar
+                    if state == 'incomplete':
+                        bar.titleLabel.setText('自动检查更新未完成')
+                    elif state == 'local_test':
+                        bar.titleLabel.setText('本地测试版 · 仅检查线路，不下载安装')
+                    QTimer.singleShot(4000, bar, bar.close)
+                else:
+                    bar.close()
+            elif state == 'local_test' and self._update_manual:
+                self.show_info('本地测试版', '当前已开启本地更新保护。')
         if state in ('downloading','fallback','ready','failed','install_failed'):
-            self.about_tab.update_progress.apply(dict(details,stage='failed' if state=='install_failed' else
+            self.about_tab.update_sources.apply(state, details)
+            self._update_progress(dict(details,stage='failed' if state=='install_failed' else
                 'download' if state=='downloading' else state))
-        elif state in ('current','no_release','source_mode','local_test'):
+        elif state in ('current','incomplete','no_release','source_mode','local_test'):
             self.about_tab.update_progress.hide()
-        if state in ('ready', 'failed', 'install_failed', 'current', 'no_release', 'source_mode', 'local_test'):
+        if state in ('ready', 'failed', 'install_failed', 'current', 'incomplete', 'no_release', 'source_mode', 'local_test'):
             bar = getattr(self, '_update_download_bar', None)
             self._update_download_bar = None
+            self._update_download_progress = None
             if bar is not None:
                 try:
                     bar.close()
@@ -1166,20 +1206,24 @@ class CS2Tool(FluentWindow):
         if state == 'downloading' and not self._update_download_notice:
             self._update_download_notice = True
             self.diagnostic_actions.reset_notification_action()
-            self._update_download_bar = InfoBar.info('发现可用更新',
+            self._update_download_bar = InfoBar(InfoBarIcon.INFORMATION, '发现可用更新',
                 f'正在自动下载 {version}，完成校验后会在此提示。你可以继续使用工具箱。',
                 parent=self, duration=-1, orient=Qt.Vertical)
-            from app.ui.update_progress import UpdateProgressView
             self._update_download_progress=UpdateProgressView(self._update_download_bar)
+            self._update_download_progress.setMinimumWidth(390)
             self._update_download_bar.addWidget(self._update_download_progress)
             self._update_download_progress.apply(dict(details,stage='download'))
+            self._update_download_bar.adjustSize()
+            self._update_download_bar.show()
             self.tray_icon.showMessage("CS2 工具箱自动更新",
                 f"正在后台自动预下载 {version}，下载完成后将在完全退出工具时安装。",
                 QSystemTrayIcon.MessageIcon.Information, 8000)
         elif state == 'ready' and not self._update_ready_notice:
             self._update_ready_notice = True
             self.diagnostic_actions.reset_notification_action()
+            source = source_name(details)
             self.show_success('更新下载成功',
+                (f'{source}\n' if source else '') +
                 f'{version} 已下载并通过校验。完全退出工具箱后安装，安装完成后请重新启动；最小化到托盘不会安装。',
                 duration=-1)
             self.tray_icon.showMessage("CS2 工具箱更新已就绪",
@@ -1188,14 +1232,25 @@ class CS2Tool(FluentWindow):
         elif state in ('failed', 'install_failed'):
             self._update_download_notice = self._update_ready_notice = False
             self.diagnostic_actions.show_failure(details)
+        elif state == 'incomplete':
+            self._update_download_notice = self._update_ready_notice = False
+            if self._update_manual:
+                self.show_info('更新检查未完成',
+                    f'Gitee 与本机 {version} 一致。\nGitHub 主仓库和备用仓库均检查失败，请稍后重试或导出日志。',
+                    duration=8000)
         elif state in ('current', 'no_release', 'source_mode') and self._update_manual:
+            sources = {'gitee': 'Gitee', 'github': 'GitHub 主仓库', 'fork': 'GitHub 备用仓库'}
+            matched = source_name(details) or '已检查的线路'
+            missing = {e.get('source') for e in details.get('sources', []) if e.get('stage') == 'release_list'}
+            skipped = '、'.join(label for key, label in sources.items() if key in missing)
             messages = {
-                'current': '当前版本及程序文件已与发布包一致。',
+                'current': f'本机 {version} 与 {matched} 的发布包一致。' +
+                           (f'\n未能读取以下线路的发布列表：{skipped}。' if skipped else ''),
                 'no_release': '更新线路暂未发布可用的安装包。',
                 'source_mode': '源码运行模式只检查版本，请通过 Git 同步源码。',
             }
             self.show_info("检查更新", messages[state])
-        if state in ('ready', 'current', 'no_release', 'failed', 'source_mode'):
+        if state in ('ready', 'current', 'incomplete', 'no_release', 'failed', 'source_mode', 'local_test'):
             self._update_manual = False
 
     def closeEvent(self, event):

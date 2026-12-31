@@ -194,6 +194,12 @@ class AutoUpdater(QObject):
         client = None
         try:
             if self._local_test_build():
+                # Explicitly opt in to route diagnostics without opening an
+                # archive, touching the install cache or scheduling an update.
+                if _read_json(self.context.root/'local-test-build.json').get('preview_routes') is True:
+                    client = self.client_factory()
+                    client.diagnostic = lambda event, detail: self._debug(event, **detail)
+                    list(client.candidates(self.version, lists_only=True))
                 self._publish('local_test', version=self.version)
                 return
             if self.context:
@@ -305,12 +311,26 @@ class AutoUpdater(QObject):
                     if not ready or folder.resolve() not in Path(ready).parents:
                         self._remove_download(folder)
             update_target()
+            unavailable = {e.get('source') for e in client.errors if e.get('stage') == 'release_list'}
             if current_match is not None and version_key(newest) == version_key(self.version):
                 release, manifest = current_match
+                # A matching mirror cannot confirm the GitHub release when neither
+                # list was reachable. Keep a previously verified newer update.
+                if release.source == 'gitee' and {'github', 'fork'} <= unavailable:
+                    pending = _read_json(self.cache/'pending.json')
+                    try:
+                        newer_pending = version_key(pending.get('version')) > version_key(self.version)
+                    except (ValueError, TypeError):
+                        newer_pending = False
+                    if newer_pending and self._resume_ready():
+                        return
+                    self._publish('incomplete', version=self.version, source=release.source,
+                                  sources=list(client.errors))
+                    return
                 self._receipt(release, manifest)
                 (self.cache/'pending.json').unlink(missing_ok=True)
                 self._prune_downloads()
-                self._publish('current', version=self.version, sources=list(client.errors))
+                self._publish('current', version=self.version, source=release.source, sources=list(client.errors))
                 return
             pending = _read_json(self.cache/'pending.json') if self.context else {}
             try:
