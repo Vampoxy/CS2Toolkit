@@ -291,9 +291,9 @@ class HomePage(ScrollArea):
             self.status_gsi_server.setText("未运行")
             self.status_gsi_server.setStyleSheet("color: red;")
 
-        self.video_status_label.setText(self.parent_window.config_manager.get("current_video", "未知"))
-        self.sound_status_label.setText(self.parent_window.config_manager.get("current_sound", "未知"))
-        self.font_status_label.setText(self.parent_window.config_manager.get("current_font", "未知"))
+        self.video_status_label.setText(self.parent_window.config_manager.get("current_video") or "未设置")
+        self.sound_status_label.setText(self.parent_window.config_manager.get("current_sound") or "未设置")
+        self.font_status_label.setText(self.parent_window.config_manager.get("current_font") or "未设置")
 
         events = self.parent_window.config_manager.get("gsi_events", [])
         self.gsi_count_label.setText(f"{len(events)} 个")

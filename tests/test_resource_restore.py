@@ -5,6 +5,7 @@ from unittest.mock import patch
 from app.logic.video_replacer import VideoReplacer
 from app.logic.font_replacer import FontReplacer
 from app.logic.sound_replacer import SoundReplacer
+from app.logic.personalization_restore import restore_personalization
 
 
 class ResourceRestoreTests(unittest.TestCase):
@@ -28,6 +29,99 @@ class ResourceRestoreTests(unittest.TestCase):
         self.ttf.write_bytes(b'custom font')
         self.audio = self.lib / 'custom.vsnd_c'
         self.audio.write_bytes(b'custom audio')
+
+    def test_selected_restore_retains_presets_and_unselected_items(self):
+        (self.videos/'linemap.webm').write_bytes(b'original')
+        (self.videos/'intro.webm').write_bytes(b'intro')
+        self.assertTrue(self.video.replace_start_button(str(self.clip))['success'])
+        self.assertTrue(self.video.replace_video(str(self.clip), 'intl')['success'])
+        self.assertTrue(self.sound.replace_sound(str(self.audio))['success'])
+        self.assertTrue(self.font.replace_font(str(self.ttf))['success'])
+        config = dict(current_video='clip', current_font_path=str(self.ttf), current_font='custom',
+                      font_ui_scale=1.25, font_presets=['keep'], current_sound='sound')
+        results = restore_personalization(self.game, config, ['font', 'start_button'])
+        self.assertEqual([v[0] for v in results.values()], ['restored', 'restored'])
+        self.assertEqual((self.videos/'linemap.webm').read_bytes(), b'original')
+        self.assertNotEqual((self.videos/'intro.webm').read_bytes(), b'intro')
+        self.assertEqual(config['current_video'], 'clip')
+        self.assertFalse(config.get('current_font_path'))
+        self.assertFalse(config.get('current_font'))
+        self.assertEqual(config['font_ui_scale'], 1)
+        self.assertEqual(config['font_presets'], ['keep'])
+        results = restore_personalization(self.game, config, ['video', 'sound'])
+        self.assertEqual([v[0] for v in results.values()], ['restored', 'restored'])
+        self.assertEqual((self.videos/'intro.webm').read_bytes(), b'intro')
+
+    def test_legacy_font_without_backup_quarantines_only_known_files(self):
+        self.assertTrue(self.font.replace_font(str(self.ttf), ui_scale=1.25)['success'])
+        root = self.game/'.cs2toolkit-resource-backups/font'
+        (root/'active.json').unlink()
+        (self.fonts/'keep.ttf').write_bytes(b'unrelated')
+        config = dict(current_font_path=str(self.ttf))
+        result = restore_personalization(self.game, config, ['font'])
+        self.assertEqual(result['font'][0], 'verify')
+        self.assertFalse(config.get('current_font_path'))
+        self.assertFalse((self.fonts/'fonts.conf').exists())
+        self.assertFalse(self.global_conf.exists())
+        self.assertFalse((self.fonts/'custom.ttf').exists())
+        self.assertEqual(next(root.glob('legacy-*/custom.ttf')).read_bytes(), self.ttf.read_bytes())
+        self.assertEqual((self.fonts/'keep.ttf').read_bytes(), b'unrelated')
+
+    def test_verified_game_retains_unknown_files_and_moves_matching_old_font_copy(self):
+        source = self.lib/'原字体.ttf'
+        source.write_bytes(b'font contents')
+        (self.fonts/source.name).write_bytes(source.read_bytes())
+        (self.fonts/'cs2toolkit.ttf').write_bytes(b'unrelated')
+        (self.fonts/'fonts.conf').write_bytes(b'restored by Steam')
+        result = restore_personalization(self.game, dict(current_font_path=str(source)), ['font'])
+        self.assertEqual(result['font'][0], 'verify')
+        self.assertTrue(source.exists())
+        self.assertFalse((self.fonts/source.name).exists())
+        self.assertEqual((self.fonts/'cs2toolkit.ttf').read_bytes(), b'unrelated')
+        self.assertEqual((self.fonts/'fonts.conf').read_bytes(), b'restored by Steam')
+
+    def test_backup_containing_previous_tool_config_is_not_official(self):
+        self.assertTrue(self.font.replace_font(str(self.ttf))['success'])
+        (self.game/'.cs2toolkit-resource-backups/font/active.json').unlink()
+        another = self.lib/'second.ttf'
+        another.write_bytes(b'new font')
+        self.assertTrue(self.font.replace_font(str(another))['success'])
+        self.assertEqual(restore_personalization(self.game, {}, ['font'])['font'][0], 'verify')
+        self.assertFalse(self.global_conf.exists())
+        self.assertFalse((self.fonts/'custom.ttf').exists())
+
+    def test_invalid_backup_does_not_trigger_legacy_cleanup_or_block_other_items(self):
+        self.assertTrue(self.font.replace_font(str(self.ttf))['success'])
+        (self.game/'.cs2toolkit-resource-backups/font/active.json').write_text('broken')
+        self.assertTrue(self.sound.replace_sound(str(self.audio))['success'])
+        config = dict(current_font_path=str(self.ttf), current_video='intro')
+        result = restore_personalization(self.game, config, ['font', 'sound', 'video'])
+        self.assertEqual(result['font'][0], 'failed')
+        self.assertEqual(result['video'][0], 'verify')
+        self.assertEqual(result['sound'][0], 'restored')
+        self.assertTrue(config['current_font_path'])
+        self.assertTrue(self.global_conf.exists())
+
+    def test_legacy_restore_preserves_unrecognized_configs_and_unrelated_cache(self):
+        from app.logic.font_config import FontConfigManager
+        conf = self.fonts/'fonts.conf'
+        conf.write_text(FontConfigManager.generate_fonts_conf('x', '../keep.ttf'), encoding='utf8')
+        self.global_conf.write_bytes(b'user')
+        outside = self.fonts.parent/'keep.ttf'
+        outside.write_bytes(b'user font')
+        cache = self.lib/'fontconfig/cache'
+        cache.mkdir(parents=True)
+        other = cache/('a'*32+'-le64.cache-7')
+        ours = cache/('b'*32+'-le64.cache-7')
+        other.write_bytes(b'\0C:/Windows/Fonts\0')
+        ours.write_bytes(b'\0'+self.fonts.as_posix().encode()+b'\0')
+        with patch.dict('os.environ', TEMP=str(self.lib)):
+            restore_personalization(self.game, {}, ['font'])
+        self.assertTrue(conf.exists())
+        self.assertEqual(self.global_conf.read_bytes(), b'user')
+        self.assertTrue(outside.exists())
+        self.assertTrue(other.exists())
+        self.assertFalse(ours.exists())
 
     def test_repeated_video_replacement_restores_first_original_and_only_changed_files(self):
         for name in self.video.get_target_filenames('both'):

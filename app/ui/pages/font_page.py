@@ -53,8 +53,12 @@ class FontPage(QWidget):
         scale_row.addWidget(self.scale_value_label)
         file_layout.addLayout(scale_row)
 
+        actions = QHBoxLayout()
+        self.restore_font_btn = PushButton("恢复默认字体")
         self.execute_font_btn = PrimaryPushButton("替换字体")
-        file_layout.addWidget(self.execute_font_btn)
+        actions.addWidget(self.restore_font_btn)
+        actions.addWidget(self.execute_font_btn, 1)
+        file_layout.addLayout(actions)
         layout.addWidget(file_card)
 
         # 字体预设 (Card)
